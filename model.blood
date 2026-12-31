@@ -1,0 +1,746 @@
+/// Complete Tiled Map Editor `.tmx` and `.tsx` data model:
+/// `Map`, `Tileset`, `TileDefinition`, `Layer` (Tile/ObjectGroup/Image/Group),
+/// `FiniteTileLayer`, `InfiniteTileLayer`, `Chunk`, `LayerTile`, `Object`,
+/// `ObjectShape` (all 7+ Tiled shapes), `PropertyValue` (all 9 Tiled types),
+/// `Color`, `Image`, `Frame`, and zero-allocation `TmxSummary`.
+namespace tiled_tmx
+
+/// 8-bit RGBA color parsed from `#RRGGBB` (alpha = `0xFF`) or `#AARRGGBB`.
+@derive(Copy, Eq, Show)
+pub struct Color {
+    /// Alpha channel (`0..=255`; defaults to `255` for 6-digit `#RRGGBB`).
+    pub alpha: u8
+    /// Red channel (`0..=255`).
+    pub red: u8
+    /// Green channel (`0..=255`).
+    pub green: u8
+    /// Blue channel (`0..=255`).
+    pub blue: u8
+}
+
+/// Construct a `Color` from `(alpha, red, green, blue)`.
+@inline(always)
+pub fn Color.argb(alpha: u8, red: u8, green: u8, blue: u8) -> Color {
+    Color { alpha, red, green, blue }
+}
+
+/// Construct an opaque `Color` (`alpha = 255`) from `(red, green, blue)`.
+@inline(always)
+pub fn Color.rgb(red: u8, green: u8, blue: u8) -> Color {
+    Color { alpha: 255u8, red, green, blue }
+}
+
+/// Pack color as `0xAARRGGBB` `u32`.
+@inline(always)
+pub fn Color.to_argb_u32(c: Color) -> u32 {
+    (c.alpha.to_u32() << 24u32)
+        | (c.red.to_u32() << 16u32)
+        | (c.green.to_u32() << 8u32)
+        | c.blue.to_u32()
+}
+
+/// Map tile grid orientation (`orientation` attribute on `<map>`).
+@derive(Copy, Eq, Show)
+pub enum Orientation {
+    Orthogonal
+    Isometric
+    Staggered
+    Hexagonal
+    Oblique
+}
+
+/// Return canonical TMX attribute string for `Orientation`.
+pub fn Orientation.as_str(o: Orientation) -> str {
+    match o {
+        .Orthogonal => "orthogonal",
+        .Isometric => "isometric",
+        .Staggered => "staggered",
+        .Hexagonal => "hexagonal",
+        .Oblique => "oblique",
+    }
+}
+
+/// Return stable discriminant (`0..=4`) for hashing / serialization.
+@inline(always)
+pub fn Orientation.to_code(o: Orientation) -> u8 {
+    match o {
+        .Orthogonal => 0u8,
+        .Isometric => 1u8,
+        .Staggered => 2u8,
+        .Hexagonal => 3u8,
+        .Oblique => 4u8,
+    }
+}
+
+/// Tile rendering order for orthogonal maps (`renderorder` attribute on `<map>`).
+@derive(Copy, Eq, Show)
+pub enum RenderOrder {
+    RightDown
+    RightUp
+    LeftDown
+    LeftUp
+}
+
+/// Return canonical TMX attribute string for `RenderOrder`.
+pub fn RenderOrder.as_str(r: RenderOrder) -> str {
+    match r {
+        .RightDown => "right-down",
+        .RightUp => "right-up",
+        .LeftDown => "left-down",
+        .LeftUp => "left-up",
+    }
+}
+
+/// Return stable discriminant (`0..=3`) for hashing / serialization.
+@inline(always)
+pub fn RenderOrder.to_code(r: RenderOrder) -> u8 {
+    match r {
+        .RightDown => 0u8,
+        .RightUp => 1u8,
+        .LeftDown => 2u8,
+        .LeftUp => 3u8,
+    }
+}
+
+/// Stagger axis for Staggered and Hexagonal maps (`staggeraxis` attribute).
+@derive(Copy, Eq, Show)
+pub enum StaggerAxis {
+    X
+    Y
+}
+
+/// Return canonical TMX attribute string for `StaggerAxis`.
+pub fn StaggerAxis.as_str(a: StaggerAxis) -> str {
+    match a {
+        .X => "x",
+        .Y => "y",
+    }
+}
+
+/// Stagger index for Staggered and Hexagonal maps (`staggerindex` attribute).
+@derive(Copy, Eq, Show)
+pub enum StaggerIndex {
+    Even
+    Odd
+}
+
+/// Return canonical TMX attribute string for `StaggerIndex`.
+pub fn StaggerIndex.as_str(idx: StaggerIndex) -> str {
+    match idx {
+        .Even => "even",
+        .Odd => "odd",
+    }
+}
+
+/// Draw order for `<objectgroup>` layers (`draworder` attribute).
+@derive(Copy, Eq, Show)
+pub enum DrawOrder {
+    TopDown
+    Index
+}
+
+/// Return canonical TMX attribute string for `DrawOrder`.
+pub fn DrawOrder.as_str(d: DrawOrder) -> str {
+    match d {
+        .TopDown => "topdown",
+        .Index => "index",
+    }
+}
+
+/// Tileset tile rendering size (`tilerendersize` attribute on `<tileset>`).
+@derive(Copy, Eq, Show)
+pub enum TileRenderSize {
+    Tile
+    Grid
+}
+
+/// Return canonical TMX attribute string for `TileRenderSize`.
+pub fn TileRenderSize.as_str(s: TileRenderSize) -> str {
+    match s {
+        .Tile => "tile",
+        .Grid => "grid",
+    }
+}
+
+/// Tileset fill mode (`fillmode` attribute on `<tileset>`).
+@derive(Copy, Eq, Show)
+pub enum FillMode {
+    Stretch
+    PreserveAspectFit
+}
+
+/// Return canonical TMX attribute string for `FillMode`.
+pub fn FillMode.as_str(m: FillMode) -> str {
+    match m {
+        .Stretch => "stretch",
+        .PreserveAspectFit => "preserve-aspect-fit",
+    }
+}
+
+/// Alignment for tile objects referencing a tileset (`objectalignment` attribute).
+@derive(Copy, Eq, Show)
+pub enum ObjectAlignment {
+    Unspecified
+    TopLeft
+    Top
+    TopRight
+    Left
+    Center
+    Right
+    BottomLeft
+    Bottom
+    BottomRight
+}
+
+/// Return canonical TMX attribute string for `ObjectAlignment`.
+pub fn ObjectAlignment.as_str(a: ObjectAlignment) -> str {
+    match a {
+        .Unspecified => "unspecified",
+        .TopLeft => "topleft",
+        .Top => "top",
+        .TopRight => "topright",
+        .Left => "left",
+        .Center => "center",
+        .Right => "right",
+        .BottomLeft => "bottomleft",
+        .Bottom => "bottom",
+        .BottomRight => "bottomright",
+    }
+}
+
+/// Horizontal text alignment (`halign` attribute on `<text>`).
+@derive(Copy, Eq, Show)
+pub enum HorizontalAlignment {
+    Left
+    Center
+    Right
+    Justify
+}
+
+/// Return canonical TMX attribute string for `HorizontalAlignment`.
+pub fn HorizontalAlignment.as_str(a: HorizontalAlignment) -> str {
+    match a {
+        .Left => "left",
+        .Center => "center",
+        .Right => "right",
+        .Justify => "justify",
+    }
+}
+
+/// Vertical text alignment (`valign` attribute on `<text>`).
+@derive(Copy, Eq, Show)
+pub enum VerticalAlignment {
+    Top
+    Center
+    Bottom
+}
+
+/// Return canonical TMX attribute string for `VerticalAlignment`.
+pub fn VerticalAlignment.as_str(a: VerticalAlignment) -> str {
+    match a {
+        .Top => "top",
+        .Center => "center",
+        .Bottom => "bottom",
+    }
+}
+
+/// Tile `<data>` payload encoding format.
+@derive(Copy, Eq, Show)
+pub enum DataEncoding {
+    /// Legacy XML `<tile gid="..."/>` child elements (no `encoding` attribute).
+    Xml
+    /// Comma-separated decimal 32-bit unsigned GIDs (`encoding="csv"`).
+    Csv
+    /// RFC 4648 Base64-encoded little-endian `u32` GID stream (`encoding="base64"`).
+    Base64
+}
+
+/// Tile `<data>` payload compression algorithm (valid only with `DataEncoding.Base64`).
+@derive(Copy, Eq, Show)
+pub enum DataCompression {
+    /// Uncompressed payload.
+    None
+    /// RFC 1950 Zlib stream (`compression="zlib"`).
+    Zlib
+    /// RFC 1952 Gzip stream (`compression="gzip"`).
+    Gzip
+}
+
+/// Resolved tile placement inside a `TileLayer` or tile `Object`.
+@derive(Copy, Eq, Show)
+pub struct LayerTile {
+    /// 0-based index into `Map.tilesets` (guaranteed valid for map tiles).
+    pub tileset_index: u32
+    /// Local tile ID within that tileset (`gid - tileset.firstgid`).
+    pub id: u32
+    /// Flipped horizontally (`0x8000_0000` flag).
+    pub flip_h: bool
+    /// Flipped vertically (`0x4000_0000` flag).
+    pub flip_v: bool
+    /// Flipped anti-diagonally (`0x2000_0000` flag).
+    pub flip_d: bool
+    /// Rotated 120 degrees clockwise on hexagonal maps (`0x1000_0000` flag).
+    pub rotated_hex_120: bool
+}
+
+/// Custom typed property value attached to maps, tilesets, tiles, layers, or objects.
+@derive(Eq, Show)
+pub enum PropertyValue {
+    /// UTF-8 string value (`type="string"` or omitted).
+    String(str)
+    /// 32-bit signed integer value (`type="int"`).
+    Int(i32)
+    /// 32-bit IEEE-754 floating-point value (`type="float"`).
+    Float(f32)
+    /// Boolean value (`type="bool"`, `"true"` or `"false"`).
+    Bool(bool)
+    /// 8-bit ARGB color (`type="color"`, `#RRGGBB` or `#AARRGGBB`).
+    Color(Color)
+    /// File path relative to the map or tileset (`type="file"`).
+    File(str)
+    /// Referenced object ID, or `0` if unset (`type="object"`).
+    Object(u32)
+    /// Nested list of unnamed property items (`type="list"`).
+    List(Vec<PropertyValue>)
+    /// Structured class property with optional `propertytype` name and child properties (`type="class"`).
+    Class { pub property_type: str, pub properties: Vec<Property> }
+}
+
+/// Named custom property entry (`<property name="..." ...>`).
+@derive(Eq, Show)
+pub struct Property {
+    /// Property name (`name` attribute).
+    pub name: str
+    /// Typed property value.
+    pub value: PropertyValue
+}
+
+/// Image reference (`<image source="..." width="..." height="..." trans="..."/>`).
+@derive(Eq, Show)
+pub struct Image {
+    /// Relative or absolute image path (`source` attribute).
+    pub source: str
+    /// Image width in pixels (`width` attribute).
+    pub width: i32
+    /// Image height in pixels (`height` attribute).
+    pub height: i32
+    /// Optional transparent color key (`trans` attribute).
+    pub transparent_color: Option<Color>
+}
+
+/// Single frame in a tile `<animation>`.
+@derive(Copy, Eq, Show)
+pub struct Frame {
+    /// Local tile ID inside the parent tileset (`tileid` attribute).
+    pub tile_id: u32
+    /// Display duration in milliseconds (`duration` attribute).
+    pub duration: u32
+}
+
+/// Sub-rectangle within a tile image (`x`, `y`, `width`, `height` on `<tile>`).
+@derive(Copy, Eq, Show)
+pub struct ImageRect {
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+}
+
+/// Allowed tile transformations (`<transformations .../>` inside `<tileset>`).
+@derive(Copy, Eq, Show)
+pub struct Transformations {
+    pub hflip: bool
+    pub vflip: bool
+    pub rotate: bool
+    pub prefer_untransformed: bool
+}
+
+/// Default `Transformations` (all flags `false`).
+@inline(always)
+pub fn Transformations.default() -> Transformations {
+    Transformations {
+        hflip: false,
+        vflip: false,
+        rotate: false,
+        prefer_untransformed: false,
+    }
+}
+
+/// 2D vertex point used by `<polygon>` and `<polyline>`.
+@derive(Copy, Eq, Show)
+pub struct Point {
+    pub x: f32
+    pub y: f32
+}
+
+/// Rich text styling and content for a `<text>` object.
+@derive(Eq, Show)
+pub struct TextData {
+    pub font_family: str
+    pub pixel_size: u32
+    pub wrap: bool
+    pub color: Color
+    pub bold: bool
+    pub italic: bool
+    pub underline: bool
+    pub strikeout: bool
+    pub kerning: bool
+    pub halign: HorizontalAlignment
+    pub valign: VerticalAlignment
+    pub text: str
+}
+
+/// Construct default `TextData` matching Tiled defaults (`sans-serif`, `16px`, black, `kerning = true`).
+pub fn TextData.default() -> TextData {
+    TextData {
+        font_family: "sans-serif",
+        pixel_size: 16u32,
+        wrap: false,
+        color: Color.rgb(0u8, 0u8, 0u8),
+        bold: false,
+        italic: false,
+        underline: false,
+        strikeout: false,
+        kerning: true,
+        halign: .Left,
+        valign: .Top,
+        text: "",
+    }
+}
+
+/// Geometric shape of a Tiled `<object>`.
+@derive(Eq, Show)
+pub enum ObjectShape {
+    /// Axis-aligned rectangle (default shape when no child shape tag is present).
+    Rect { pub width: f32, pub height: f32 }
+    /// Ellipse inscribed in `(width, height)` (`<ellipse/>`).
+    Ellipse { pub width: f32, pub height: f32 }
+    /// Capsule inscribed in `(width, height)` (`<capsule/>`, Tiled 1.11+).
+    Capsule { pub width: f32, pub height: f32 }
+    /// Single point marker at `(Object.x, Object.y)` (`<point/>`).
+    Point
+    /// Closed polygon defined by vertices relative to `(Object.x, Object.y)` (`<polygon points="..."/>`).
+    Polygon { pub points: Vec<Point> }
+    /// Open polyline defined by vertices relative to `(Object.x, Object.y)` (`<polyline points="..."/>`).
+    Polyline { pub points: Vec<Point> }
+    /// Formatted text box (`<text ...>content</text>`).
+    Text { pub width: f32, pub height: f32, pub text: TextData }
+}
+
+/// A single `<object>` inside an `<objectgroup>` or tile collision group.
+@derive(Eq, Show)
+pub struct Object {
+    pub id: u32
+    pub name: str
+    /// User-defined class/type (`class` in Tiled 1.9+, `type` in older Tiled).
+    pub user_type: str
+    pub x: f32
+    pub y: f32
+    pub rotation: f32
+    pub opacity: f32
+    pub visible: bool
+    /// Optional raw 32-bit GID (including flip flags) if this is a tile object (`gid` attribute).
+    pub gid: Option<u32>
+    /// Resolved tile placement when `gid` is present and matches a map tileset.
+    pub tile: Option<LayerTile>
+    pub shape: ObjectShape
+    pub properties: Vec<Property>
+}
+
+/// An `<objectgroup>` layer (or tile collision `<objectgroup>`).
+@derive(Eq, Show)
+pub struct ObjectGroup {
+    pub color: Option<Color>
+    pub draw_order: DrawOrder
+    pub objects: Vec<Object>
+}
+
+/// Explicit per-tile metadata (`<tile id="...">`) inside a `<tileset>`.
+@derive(Eq, Show)
+pub struct TileDefinition {
+    pub id: u32
+    /// User-defined tile class/type (`class` or `type` attribute).
+    pub user_type: str
+    /// Random placement probability (defaults to `1.0`).
+    pub probability: f32
+    /// Tile image (used by image-collection tilesets).
+    pub image: Option<Image>
+    /// Optional sub-rectangle within `image`.
+    pub image_rect: Option<ImageRect>
+    /// Optional frame animation (`<animation><frame .../></animation>`).
+    pub animation: Option<Vec<Frame>>
+    /// Optional collision shapes (`<objectgroup>`).
+    pub collision: Option<ObjectGroup>
+    pub properties: Vec<Property>
+}
+
+/// A Tiled `<tileset>` (either inline in `.tmx`, external `.tsx` reference, or standalone `.tsx`).
+@derive(Eq, Show)
+pub struct Tileset {
+    /// First global tile ID in the parent map (`0` for standalone `.tsx` files).
+    pub firstgid: u32
+    /// External `.tsx` path when declared as `<tileset firstgid="..." source="..."/>`.
+    pub source: Option<str>
+    /// Optional format `version` attribute (present on standalone `.tsx`).
+    pub version: str
+    /// Optional `tiledversion` attribute (present on standalone `.tsx`).
+    pub tiledversion: str
+    pub name: str
+    /// User-defined class/type (`class` or `type` attribute).
+    pub user_type: str
+    pub tilewidth: u32
+    pub tileheight: u32
+    pub spacing: u32
+    pub margin: u32
+    pub tilecount: u32
+    pub columns: u32
+    pub offset_x: i32
+    pub offset_y: i32
+    pub tile_render_size: TileRenderSize
+    pub fill_mode: FillMode
+    pub object_alignment: ObjectAlignment
+    pub transformations: Transformations
+    pub image: Option<Image>
+    pub tiles: Vec<TileDefinition>
+    pub properties: Vec<Property>
+}
+
+/// Return `true` if this tileset is an unresolved external `.tsx` reference.
+@inline(always)
+pub fn Tileset.is_external(ts: Tileset) -> bool {
+    ts.source is .Some(_)
+}
+
+/// Look up explicit per-tile metadata by local `tile_id` (zero-copy borrowed view).
+pub fn Tileset.find_tile(ts: Tileset, tile_id: u32) -> Option<view TileDefinition> from { ts } {
+    let i: u64 = 0u64
+    let n: u64 = ts.tiles.len()
+    while i < n {
+        if ts.tiles[i].id == tile_id {
+            return .Some(ts.tiles[i])
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// A single `<chunk>` inside an infinite map's tile layer `<data>`.
+@derive(Eq, Show)
+pub struct Chunk {
+    pub x: i32
+    pub y: i32
+    pub width: u32
+    pub height: u32
+    /// Row-major decoded tiles (`width * height` entries; `.None` = empty GID `0`).
+    pub tiles: Vec<Option<LayerTile>>
+}
+
+/// Retrieve tile at global map coordinate `(gx, gy)` if inside this chunk.
+@inline
+pub fn Chunk.get_tile_global(c: Chunk, gx: i32, gy: i32) -> Option<LayerTile> {
+    let dx: i64 = gx.to_i64() - c.x.to_i64()
+    let dy: i64 = gy.to_i64() - c.y.to_i64()
+    if dx < 0i64 || dy < 0i64 || dx >= c.width.to_i64() || dy >= c.height.to_i64() {
+        return .None
+    }
+    let idx: u64 = (dy * c.width.to_i64() + dx).to_u64()
+    if idx >= c.tiles.len() {
+        return .None
+    }
+    c.tiles[idx]
+}
+
+/// Finite tile layer data (`width * height` row-major grid).
+@derive(Eq, Show)
+pub struct FiniteTileLayer {
+    pub width: u32
+    pub height: u32
+    pub encoding: DataEncoding
+    pub compression: DataCompression
+    /// Row-major decoded tiles (`width * height` entries; `.None` = empty GID `0`).
+    pub tiles: Vec<Option<LayerTile>>
+}
+
+/// Retrieve tile at `(x, y)` in a finite tile layer, or `.None` if out of bounds or empty.
+@inline
+pub fn FiniteTileLayer.get_tile(l: FiniteTileLayer, x: i32, y: i32) -> Option<LayerTile> {
+    if x < 0i32 || y < 0i32 || x.to_u32() >= l.width || y.to_u32() >= l.height {
+        return .None
+    }
+    let idx: u64 = y.to_u64() * l.width.to_u64() + x.to_u64()
+    if idx >= l.tiles.len() {
+        return .None
+    }
+    l.tiles[idx]
+}
+
+/// Infinite tile layer data stored as a list of `<chunk>` blocks.
+@derive(Eq, Show)
+pub struct InfiniteTileLayer {
+    pub encoding: DataEncoding
+    pub compression: DataCompression
+    pub chunks: Vec<Chunk>
+}
+
+/// Retrieve tile at global coordinate `(x, y)` across all chunks in this infinite tile layer.
+pub fn InfiniteTileLayer.get_tile(l: InfiniteTileLayer, x: i32, y: i32) -> Option<LayerTile> {
+    let i: u64 = 0u64
+    let n: u64 = l.chunks.len()
+    while i < n {
+        let c: Chunk = l.chunks[i]
+        let dx: i64 = x.to_i64() - c.x.to_i64()
+        let dy: i64 = y.to_i64() - c.y.to_i64()
+        if dx >= 0i64 && dy >= 0i64 && dx < c.width.to_i64() && dy < c.height.to_i64() {
+            let idx: u64 = (dy * c.width.to_i64() + dx).to_u64()
+            if idx < c.tiles.len() {
+                return c.tiles[idx]
+            }
+            return .None
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Tile layer payload (either finite grid or infinite chunk collection).
+@derive(Eq, Show)
+pub enum TileLayer {
+    Finite(FiniteTileLayer)
+    Infinite(InfiniteTileLayer)
+}
+
+/// Retrieve tile at `(x, y)` for either a finite or infinite tile layer.
+pub fn TileLayer.get_tile(tl: TileLayer, x: i32, y: i32) -> Option<LayerTile> {
+    match tl {
+        .Finite(f) => f.get_tile(x, y),
+        .Infinite(inf) => inf.get_tile(x, y),
+    }
+}
+
+/// An `<imagelayer>` holding an optional single image and repeat flags.
+@derive(Eq, Show)
+pub struct ImageLayer {
+    pub image: Option<Image>
+    pub repeat_x: bool
+    pub repeat_y: bool
+}
+
+/// A recursive `<group>` layer organizing child layers in a hierarchy.
+@derive(Eq, Show)
+pub struct GroupLayer {
+    pub layers: Vec<Layer>
+}
+
+/// Discriminated payload of a Tiled layer (all 4 Tiled layer kinds).
+@derive(Eq, Show)
+pub enum LayerKind {
+    Tile(TileLayer)
+    ObjectGroup(ObjectGroup)
+    Image(ImageLayer)
+    Group(GroupLayer)
+}
+
+/// A Tiled map layer with common metadata and typed payload (`Tile`, `ObjectGroup`, `Image`, `Group`).
+@derive(Eq, Show)
+pub struct Layer {
+    pub id: u32
+    pub name: str
+    /// User-defined class/type (`class` or `type` attribute).
+    pub user_type: str
+    pub visible: bool
+    pub locked: bool
+    pub offset_x: f32
+    pub offset_y: f32
+    pub parallax_x: f32
+    pub parallax_y: f32
+    pub opacity: f32
+    pub blend_mode: str
+    pub tint_color: Option<Color>
+    pub properties: Vec<Property>
+    pub kind: LayerKind
+}
+
+/// Root Tiled `.tmx` map document (`<map>`).
+@derive(Eq, Show)
+pub struct Map {
+    pub version: str
+    pub tiledversion: str
+    pub orientation: Orientation
+    pub renderorder: RenderOrder
+    pub width: u32
+    pub height: u32
+    pub tilewidth: u32
+    pub tileheight: u32
+    pub hexsidelength: Option<i32>
+    pub staggeraxis: StaggerAxis
+    pub staggerindex: StaggerIndex
+    pub skew_x: i32
+    pub skew_y: i32
+    pub parallax_origin_x: f32
+    pub parallax_origin_y: f32
+    pub infinite: bool
+    pub backgroundcolor: Option<Color>
+    /// User-defined map class/type (`class` or `type` attribute).
+    pub user_type: str
+    pub nextlayerid: Option<u32>
+    pub nextobjectid: Option<u32>
+    pub tilesets: Vec<Tileset>
+    pub layers: Vec<Layer>
+    pub properties: Vec<Property>
+}
+
+/// Look up a custom property by `name` in any property slice (zero-copy borrowed view).
+pub fn find_property(props: [Property], name: str) -> Option<view PropertyValue> from { props } {
+    let i: u64 = 0u64
+    let n: u64 = props.len()
+    while i < n {
+        if props[i].name == name {
+            return .Some(props[i].value)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Count all layers recursively (including layers nested inside `Group` layers).
+pub fn count_layers_recursive(layers: [Layer]) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = layers.len()
+    while i < n {
+        total += 1u64
+        match layers[i].kind {
+            .Group(g) => {
+                total += count_layers_recursive(g.layers.view_of())
+            },
+            .Tile(_) | .ObjectGroup(_) | .Image(_) => {},
+        }
+        i += 1u64
+    }
+    total
+}
+
+/// Zero-allocation summary returned by `scan_tmx_summary(src: [u8])`.
+@derive(Eq, Show)
+pub struct TmxSummary {
+    pub orientation: Orientation
+    pub renderorder: RenderOrder
+    pub width: u32
+    pub height: u32
+    pub tilewidth: u32
+    pub tileheight: u32
+    pub infinite: bool
+    pub has_backgroundcolor: bool
+    pub backgroundcolor: Color
+    pub tileset_count: u32
+    pub external_tileset_count: u32
+    pub tile_layer_count: u32
+    pub object_group_count: u32
+    pub image_layer_count: u32
+    pub group_layer_count: u32
+    pub object_count: u32
+    pub chunk_count: u32
+    pub property_count: u32
+    /// Number of non-empty tiles counted directly from CSV `<data>`/`<chunk>` payloads (zero-alloc).
+    pub csv_nonempty_tile_count: u64
+}

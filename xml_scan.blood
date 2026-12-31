@@ -1,0 +1,1042 @@
+/// Purpose-built, zero-allocation streaming XML scanner (`XmlTokenIter`, `AttrIter`)
+/// and entity/number/color/escaping primitives over raw UTF-8 `[u8]` slices.
+///
+/// Supports XML 1.0 opening tags, self-closing tags, closing tags, attributes with
+/// entity decoding (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&#dec;`, `&#xhex;`),
+/// CDATA sections (`<![CDATA[...]]>`), comments (`<!--...-->`), processing instructions
+/// / XML declarations (`<?xml ...?>`), and DOCTYPE declarations (`<!DOCTYPE ...>`).
+///
+/// Every tokenizing and numeric-parsing fast path performs zero heap allocations,
+/// proven via `@budget(max_heap_allocs: 0)`.
+namespace tiled_tmx
+
+/// Maximum XML element nesting depth allowed by default.
+pub const DEFAULT_MAX_XML_DEPTH: u64 = 64u64
+
+/// Zero-copy half-open byte span `[start, end)` into an XML source buffer.
+@derive(Copy, Eq, Show)
+pub struct ByteSpan {
+    pub start: u64
+    pub end: u64
+}
+
+/// Return the byte length of `sp`.
+@inline(always)
+pub fn ByteSpan.len(sp: ByteSpan) -> u64 {
+    sp.end - sp.start
+}
+
+/// Return `true` if `sp` is empty (`start == end`).
+@inline(always)
+pub fn ByteSpan.is_empty(sp: ByteSpan) -> bool {
+    sp.end <= sp.start
+}
+
+/// Classification of an event yielded by `XmlTokenIter`.
+@derive(Copy, Eq, Show)
+pub enum XmlTokenKind {
+    /// Opening tag `<name attrs...>` (not self-closing).
+    Start
+    /// Self-closing tag `<name attrs.../>`.
+    Empty
+    /// Closing tag `</name>`.
+    End
+    /// Character data text outside tags (may contain XML entities).
+    Text
+    /// Literal `<![CDATA[...]]>` payload (never entity-unescaped).
+    CData
+}
+
+/// Zero-copy XML event token yielded by `XmlTokenIter`.
+@derive(Copy, Eq, Show)
+pub struct XmlToken {
+    /// Event classification.
+    pub kind: XmlTokenKind
+    /// Byte offset where this token begins in the source buffer.
+    pub offset: u64
+    /// Full QName span for `Start`/`Empty`/`End` (empty for `Text`/`CData`).
+    pub full_name: ByteSpan
+    /// Local name span after stripping optional `prefix:` (empty for `Text`/`CData`).
+    pub local_name: ByteSpan
+    /// Raw attribute region span for `Start`/`Empty`, or raw text/CDATA span for `Text`/`CData`.
+    pub body: ByteSpan
+}
+
+/// Zero-copy attribute key/value spans yielded by `AttrIter`.
+@derive(Copy, Eq, Show)
+pub struct XmlAttr {
+    /// Byte offset of the attribute name.
+    pub offset: u64
+    /// Full attribute QName span.
+    pub full_name: ByteSpan
+    /// Local attribute name span (after stripping optional `prefix:`).
+    pub local_name: ByteSpan
+    /// Raw attribute value span between its enclosing quotes (may contain entities).
+    pub value: ByteSpan
+}
+
+/// Zero-allocation iterator over attributes inside a `Start` or `Empty` tag's `body` span.
+@derive(Copy)
+pub struct AttrIter {
+    priv src: [u8]
+    priv pos: u64
+    priv end: u64
+}
+
+/// Construct an `AttrIter` over `src[span.start..span.end]`.
+@inline(always)
+pub fn AttrIter.new(src: [u8], span: ByteSpan) -> AttrIter from { src } {
+    AttrIter { src, pos: span.start, end: span.end }
+}
+
+/// Yield the next `XmlAttr` in `it`, or `.None` when all attributes have been consumed.
+pub fn AttrIter.next(mut it: AttrIter) -> Option<XmlAttr> fails { TmxError } {
+    let src: [u8] = it.src
+    let end: u64 = it.end
+    let p: u64 = it.pos
+    while p < end && is_xml_ws(src[p]) {
+        p += 1u64
+    }
+    if p >= end {
+        it.pos = end
+        return .None
+    }
+    let name_start: u64 = p
+    if !is_name_start_byte(src[p]) {
+        fail .MalformedXml { at: p }
+    }
+    let local_start: u64 = if src[p] == 58u8 { p + 1u64 } else { p }
+    p += 1u64
+    while p < end && is_name_char_byte(src[p]) {
+        if src[p] == 58u8 && local_start == name_start {
+            local_start = p + 1u64
+        }
+        p += 1u64
+    }
+    let name_end: u64 = p
+    while p < end && is_xml_ws(src[p]) {
+        p += 1u64
+    }
+    if p >= end || src[p] != 61u8 {
+        fail .MalformedXml { at: p }
+    }
+    p += 1u64
+    while p < end && is_xml_ws(src[p]) {
+        p += 1u64
+    }
+    if p >= end {
+        fail .UnexpectedEof { at: p }
+    }
+    let quote: u8 = src[p]
+    if quote != 34u8 && quote != 39u8 {
+        fail .MalformedXml { at: p }
+    }
+    p += 1u64
+    let val_start: u64 = p
+    let close_q: u64 = std.bytes.find_byte(src, val_start, end, quote)
+    if close_q >= end {
+        fail .UnexpectedEof { at: val_start }
+    }
+    let val_end: u64 = close_q
+    let after_q: u64 = close_q + 1u64
+    // XML 1.0 requires whitespace between adjacent attributes.
+    if after_q < end && !is_xml_ws(src[after_q]) {
+        fail .MalformedXml { at: after_q }
+    }
+    it.pos = after_q
+    .Some(XmlAttr {
+        offset: name_start,
+        full_name: ByteSpan { start: name_start, end: name_end },
+        local_name: ByteSpan { start: local_start, end: name_end },
+        value: ByteSpan { start: val_start, end: val_end },
+    })
+}
+
+/// Zero-allocation streaming XML tokenizer over a UTF-8 `[u8]` slice.
+///
+/// Validates UTF-8 once via SIMD on construction, skips optional UTF-8 BOM,
+/// comments (`<!--...-->`), processing instructions (`<?...?>`), and `<!DOCTYPE ...>`,
+/// and yields `Start`, `Empty`, `End`, `Text`, and `CData` tokens with zero heap allocations.
+@derive(Copy)
+pub struct XmlTokenIter {
+    priv src: [u8]
+    priv pos: u64
+    priv end: u64
+}
+
+/// Construct an `XmlTokenIter`, validating UTF-8 upfront and skipping an optional UTF-8 BOM.
+pub fn XmlTokenIter.new(src: [u8]) -> XmlTokenIter from { src } fails { TmxError } {
+    if src.len() == 0u64 {
+        fail .EmptyInput
+    }
+    try {
+        std.bytes.validate_utf8(src)?
+    } catch {
+        std.Malformed { at } => fail .InvalidUtf8 { at },
+    }
+    let start: u64 = if src.len() >= 3u64
+        && src[0u64] == 0xEFu8
+        && src[1u64] == 0xBBu8
+        && src[2u64] == 0xBFu8
+    {
+        3u64
+    } else {
+        0u64
+    }
+    XmlTokenIter { src, pos: start, end: src.len() }
+}
+
+/// Construct an `XmlTokenIter` assuming UTF-8 was already validated (internal helper).
+@inline(always)
+priv fn XmlTokenIter.from_validated(src: [u8], start: u64) -> XmlTokenIter from { src } {
+    XmlTokenIter { src, pos: start, end: src.len() }
+}
+
+/// Return current byte offset of the tokenizer cursor.
+@inline(always)
+pub fn XmlTokenIter.position(it: XmlTokenIter) -> u64 {
+    it.pos
+}
+
+/// Create an `AttrIter` for a `Start` or `Empty` token yielded by `it`.
+@inline(always)
+pub fn XmlTokenIter.attrs(it: XmlTokenIter, tok: XmlToken) -> AttrIter from { it } {
+    AttrIter { src: it.src, pos: tok.body.start, end: tok.body.end }
+}
+
+/// Yield the next XML token (`Start`, `Empty`, `End`, `Text`, or `CData`), or `.None` at EOF.
+pub fn XmlTokenIter.next(mut it: XmlTokenIter) -> Option<XmlToken> fails { TmxError } {
+    let src: [u8] = it.src
+    let n: u64 = it.end
+    while it.pos < n {
+        let p: u64 = it.pos
+        if src[p] != 60u8 {
+            // Character text run up to next `<` (or EOF).
+            let lt: u64 = std.bytes.find_byte(src, p, n, 60u8)
+            it.pos = lt
+            return .Some(XmlToken {
+                kind: .Text,
+                offset: p,
+                full_name: ByteSpan { start: p, end: p },
+                local_name: ByteSpan { start: p, end: p },
+                body: ByteSpan { start: p, end: lt },
+            })
+        }
+        // `src[p] == '<'`
+        if p + 1u64 >= n {
+            fail .UnexpectedEof { at: p }
+        }
+        let b1: u8 = src[p + 1u64]
+        if b1 == 63u8 {
+            // Processing instruction / XML declaration `<? ... ?>`
+            let end_pi: u64 = std.bytes.find(src, p + 2u64, n, "?>")
+            if end_pi >= n {
+                fail .UnexpectedEof { at: p }
+            }
+            it.pos = end_pi + 2u64
+        } else if b1 == 33u8 {
+            // Comment `<!-- ... -->`, CDATA `<![CDATA[ ... ]]>`, or `<!DOCTYPE ...>`
+            if p + 3u64 < n && src[p + 2u64] == 45u8 && src[p + 3u64] == 45u8 {
+                let end_cm: u64 = std.bytes.find(src, p + 4u64, n, "-->")
+                if end_cm >= n {
+                    fail .UnexpectedEof { at: p }
+                }
+                it.pos = end_cm + 3u64
+            } else if p + 8u64 < n
+                && src[p + 2u64] == 91u8
+                && src[p + 3u64] == 67u8
+                && src[p + 4u64] == 68u8
+                && src[p + 5u64] == 65u8
+                && src[p + 6u64] == 84u8
+                && src[p + 7u64] == 65u8
+                && src[p + 8u64] == 91u8
+            {
+                let cstart: u64 = p + 9u64
+                let cend: u64 = std.bytes.find(src, cstart, n, "]]>")
+                if cend >= n {
+                    fail .UnexpectedEof { at: p }
+                }
+                it.pos = cend + 3u64
+                return .Some(XmlToken {
+                    kind: .CData,
+                    offset: p,
+                    full_name: ByteSpan { start: p, end: p },
+                    local_name: ByteSpan { start: p, end: p },
+                    body: ByteSpan { start: cstart, end: cend },
+                })
+            } else {
+                // `<!DOCTYPE ...>` or similar declaration (handles nested `[...]`)
+                let cur: u64 = p + 2u64
+                let depth: u64 = 1u64
+                let in_q: u8 = 0u8
+                while cur < n && depth > 0u64 {
+                    let cb: u8 = src[cur]
+                    if in_q != 0u8 {
+                        if cb == in_q {
+                            in_q = 0u8
+                        }
+                    } else if cb == 34u8 || cb == 39u8 {
+                        in_q = cb
+                    } else if cb == 60u8 {
+                        depth += 1u64
+                    } else if cb == 62u8 {
+                        depth -= 1u64
+                    }
+                    cur += 1u64
+                }
+                if depth != 0u64 {
+                    fail .UnexpectedEof { at: p }
+                }
+                it.pos = cur
+            }
+        } else if b1 == 47u8 {
+            // Closing tag `</name>`
+            let name_pos: u64 = p + 2u64
+            let (full_name, local_name, after_name) = scan_qname_at(src, name_pos, n)?
+            let q: u64 = after_name
+            while q < n && is_xml_ws(src[q]) {
+                q += 1u64
+            }
+            if q >= n {
+                fail .UnexpectedEof { at: p }
+            }
+            if src[q] != 62u8 {
+                fail .MalformedXml { at: q }
+            }
+            it.pos = q + 1u64
+            return .Some(XmlToken {
+                kind: .End,
+                offset: p,
+                full_name,
+                local_name,
+                body: ByteSpan { start: q, end: q },
+            })
+        } else {
+            // Opening or self-closing tag `<name ...>` / `<name .../>`
+            let name_pos: u64 = p + 1u64
+            let (full_name, local_name, after_name) = scan_qname_at(src, name_pos, n)?
+            let (attr_start, attr_end, self_closing, next_pos) = scan_tag_tail_at(src, after_name, n)?
+            it.pos = next_pos
+            let kind: XmlTokenKind = if self_closing { .Empty } else { .Start }
+            return .Some(XmlToken {
+                kind,
+                offset: p,
+                full_name,
+                local_name,
+                body: ByteSpan { start: attr_start, end: attr_end },
+            })
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Low-Level XML Character, Name, Tag & Entity Primitives
+// ---------------------------------------------------------------------------
+
+/// Return `true` if `b` is XML 1.0 ASCII whitespace (` `, `\t`, `\r`, `\n`).
+@inline(always)
+pub fn is_xml_ws(b: u8) -> bool {
+    b <= 32u8 && (b == 32u8 || b == 10u8 || b == 13u8 || b == 9u8)
+}
+
+/// Return `true` if `b` is an ASCII XML Name start byte.
+@inline(always)
+priv fn is_name_start_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8
+        || b == 58u8
+}
+
+/// Return `true` if `b` is an ASCII XML Name continuation byte.
+@inline(always)
+priv fn is_name_char_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+        || b == 45u8
+        || b == 46u8
+        || b == 58u8
+}
+
+/// Scan an XML QName starting at `start`, returning `(full_name, local_name, end_pos)`.
+@inline
+priv fn scan_qname_at(src: [u8], start: u64, n: u64) -> (ByteSpan, ByteSpan, u64) fails { TmxError } {
+    if start >= n || !is_name_start_byte(src[start]) {
+        fail .MalformedXml { at: start }
+    }
+    let local_start: u64 = if src[start] == 58u8 { start + 1u64 } else { start }
+    let p: u64 = start + 1u64
+    while p < n && is_name_char_byte(src[p]) {
+        if src[p] == 58u8 && local_start == start {
+            local_start = p + 1u64
+        }
+        p += 1u64
+    }
+    if p < n {
+        let next: u8 = src[p]
+        if !is_xml_ws(next) && next != 62u8 && next != 47u8 && next != 61u8 {
+            fail .MalformedXml { at: p }
+        }
+    }
+    (
+        ByteSpan { start, end: p },
+        ByteSpan { start: local_start, end: p },
+        p,
+    )
+}
+
+/// Scan past tag attributes up to `>` or `/>`, returning `(attr_start, attr_end, self_closing, next_pos)`.
+@inline
+priv fn scan_tag_tail_at(src: [u8], attr_start: u64, n: u64) -> (u64, u64, bool, u64) fails { TmxError } {
+    if attr_start < n {
+        let b0: u8 = src[attr_start]
+        if b0 == 62u8 {
+            return (attr_start, attr_start, false, attr_start + 1u64)
+        }
+        if b0 == 47u8 && attr_start + 1u64 < n && src[attr_start + 1u64] == 62u8 {
+            return (attr_start, attr_start, true, attr_start + 2u64)
+        }
+    }
+    let p: u64 = attr_start
+    while p < n {
+        let hit: u64 = std.bytes.find_byte3(src, p, n, 62u8, 34u8, 39u8)
+        if hit >= n {
+            fail .UnexpectedEof { at: attr_start }
+        }
+        let b: u8 = src[hit]
+        if b == 62u8 {
+            let self_closing: bool = hit > attr_start && src[hit - 1u64] == 47u8
+            let attr_end: u64 = if self_closing { hit - 1u64 } else { hit }
+            return (attr_start, attr_end, self_closing, hit + 1u64)
+        }
+        let close_q: u64 = std.bytes.find_byte(src, hit + 1u64, n, b)
+        if close_q >= n {
+            fail .UnexpectedEof { at: hit }
+        }
+        p = close_q + 1u64
+    }
+    fail .UnexpectedEof { at: attr_start }
+}
+
+/// Compare `src[sp.start..sp.end]` with ASCII literal `lit`.
+@inline
+pub fn span_eq(src: [u8], sp: ByteSpan, lit: str) -> bool {
+    let n: u64 = sp.end - sp.start
+    let lb: [u8] = lit
+    if n != lb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if src[sp.start + i] != lb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Compare two `ByteSpan`s in the same buffer for byte-for-byte equality.
+@inline
+pub fn spans_eq(src: [u8], a: ByteSpan, b: ByteSpan) -> bool {
+    let n: u64 = a.end - a.start
+    if n != (b.end - b.start) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if src[a.start + i] != src[b.start + i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Trim leading and trailing XML ASCII whitespace from `sp`.
+@inline
+pub fn trim_span(src: [u8], sp: ByteSpan) -> ByteSpan {
+    let s: u64 = sp.start
+    let e: u64 = sp.end
+    while s < e && is_xml_ws(src[s]) {
+        s += 1u64
+    }
+    while e > s && is_xml_ws(src[e - 1u64]) {
+        e -= 1u64
+    }
+    ByteSpan { start: s, end: e }
+}
+
+/// Return `true` if every byte in `src[sp.start..sp.end]` is XML ASCII whitespace.
+@inline
+pub fn span_is_ws(src: [u8], sp: ByteSpan) -> bool {
+    let p: u64 = sp.start
+    while p < sp.end {
+        if !is_xml_ws(src[p]) {
+            return false
+        }
+        p += 1u64
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Entity Unescaping & UTF-8 Decoding
+// ---------------------------------------------------------------------------
+
+/// Parse a numeric XML character reference body (after `&#` and before `;`).
+priv fn parse_char_ref(src: [u8], start: u64, end: u64, amp_at: u64) -> u32 fails { TmxError } {
+    if start >= end {
+        fail .InvalidEntity { at: amp_at }
+    }
+    let val: u64 = 0u64
+    if src[start] == 120u8 || src[start] == 88u8 {
+        let p: u64 = start + 1u64
+        if p >= end {
+            fail .InvalidEntity { at: amp_at }
+        }
+        while p < end {
+            let b: u8 = src[p]
+            let d: u64 = if b >= 48u8 && b <= 57u8 {
+                (b - 48u8).to_u64()
+            } else if b >= 65u8 && b <= 70u8 {
+                (b - 55u8).to_u64()
+            } else if b >= 97u8 && b <= 102u8 {
+                (b - 87u8).to_u64()
+            } else {
+                fail .InvalidEntity { at: amp_at }
+            }
+            val = val * 16u64 + d
+            if val > 0x10_FFFFu64 {
+                fail .InvalidEntity { at: amp_at }
+            }
+            p += 1u64
+        }
+    } else {
+        let p: u64 = start
+        while p < end {
+            let b: u8 = src[p]
+            if b < 48u8 || b > 57u8 {
+                fail .InvalidEntity { at: amp_at }
+            }
+            val = val * 10u64 + (b - 48u8).to_u64()
+            if val > 0x10_FFFFu64 {
+                fail .InvalidEntity { at: amp_at }
+            }
+            p += 1u64
+        }
+    }
+    // Reject NUL and UTF-16 surrogates (invalid XML 1.0 characters).
+    if val == 0u64 || (val >= 0xD800u64 && val <= 0xDFFFu64) {
+        fail .InvalidEntity { at: amp_at }
+    }
+    val.to_u32()
+}
+
+/// Encode a validated Unicode scalar value as UTF-8 into `out`.
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32, at: u64) fails { TmxError } {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10_FFFFu32 {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        fail .InvalidEntity { at }
+    }
+}
+
+/// Unescape XML 1.0 entities in `src[start..end]` and append UTF-8 bytes into `out`.
+pub fn unescape_xml_into(src: [u8], start: u64, end: u64, mut out: std.bytes.Bytes) fails { TmxError } {
+    let p: u64 = start
+    while p < end {
+        let amp: u64 = std.bytes.find_byte(src, p, end, 38u8)
+        if amp > p {
+            out.push_bytes(src[p..amp])
+        }
+        if amp >= end {
+            return
+        }
+        let semi: u64 = std.bytes.find_byte(src, amp + 1u64, end, 59u8)
+        if semi >= end || semi == amp + 1u64 {
+            fail .InvalidEntity { at: amp }
+        }
+        let ent: ByteSpan = ByteSpan { start: amp + 1u64, end: semi }
+        if src[ent.start] == 35u8 {
+            let cp: u32 = parse_char_ref(src, ent.start + 1u64, ent.end, amp)?
+            push_utf8_scalar(mut out, cp, amp)?
+        } else if span_eq(src, ent, "amp") {
+            out.push_byte(38u8)
+        } else if span_eq(src, ent, "lt") {
+            out.push_byte(60u8)
+        } else if span_eq(src, ent, "gt") {
+            out.push_byte(62u8)
+        } else if span_eq(src, ent, "quot") {
+            out.push_byte(34u8)
+        } else if span_eq(src, ent, "apos") {
+            out.push_byte(39u8)
+        } else {
+            fail .InvalidEntity { at: amp }
+        }
+        p = semi + 1u64
+    }
+}
+
+/// Decode a raw XML attribute/text span into an owned `str`, avoiding intermediate
+/// entity-unescaping buffers whenever `&` is absent.
+@inline
+pub fn decode_xml_span_to_str(src: [u8], sp: ByteSpan) -> str fails { TmxError } {
+    if sp.end <= sp.start {
+        return ""
+    }
+    let amp: u64 = std.bytes.find_byte(src, sp.start, sp.end, 38u8)
+    if amp >= sp.end {
+        try {
+            return std.bytes.to_str(src[sp.start..sp.end])?
+        } catch {
+            std.Malformed { at } => fail .InvalidUtf8 { at: sp.start + at },
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sp.end - sp.start)
+    unescape_xml_into(src, sp.start, sp.end, mut out)?
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { at } => fail .InvalidUtf8 { at: sp.start + at },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// High-Speed Element-Level Helpers Built on `XmlTokenIter`
+// ---------------------------------------------------------------------------
+
+/// Advance `it` to the next `Start`, `Empty`, or `End` tag, ignoring `Text` and `CData`.
+/// Returns `.None` on EOF.
+@inline
+pub fn XmlTokenIter.next_tag(mut it: XmlTokenIter) -> Option<XmlToken> fails { TmxError } {
+    next_element_token(mut it)?
+}
+
+/// Advance `it` to the next `Start`, `Empty`, or `End` tag, ignoring `Text` and `CData`.
+/// Returns `.None` on EOF.
+@inline
+priv fn next_element_token(mut it: XmlTokenIter) -> Option<XmlToken> fails { TmxError } {
+    loop {
+        let .Some(tok) = it.next()? else { return .None }
+        match tok.kind {
+            .Start | .Empty | .End => return .Some(tok),
+            .Text | .CData => {},
+        }
+    }
+}
+
+/// Skip the entire subtree of an already-opened non-empty element `open_tok`,
+/// verifying balanced closing tags up to `max_depth`.
+priv fn skip_element_body(src: [u8], mut it: XmlTokenIter, open_tok: XmlToken, depth: u64, max_depth: u64) fails { TmxError } {
+    if open_tok.kind == .Empty {
+        return
+    }
+    if depth >= max_depth {
+        fail .NestingLimitExceeded { at: open_tok.offset }
+    }
+    let stack: Vec<ByteSpan> = Vec.with_capacity<ByteSpan>(8u64)
+    stack.push(open_tok.full_name)
+    while !stack.is_empty() {
+        let .Some(tok) = next_element_token(mut it)? else {
+            fail .UnexpectedEof { at: open_tok.offset }
+        }
+        match tok.kind {
+            .Start => {
+                if depth + stack.len() >= max_depth {
+                    fail .NestingLimitExceeded { at: tok.offset }
+                }
+                stack.push(tok.full_name)
+            },
+            .Empty => {},
+            .End => {
+                let top_idx: u64 = stack.len() - 1u64
+                let expected: ByteSpan = stack[top_idx]
+                if !spans_eq(src, tok.full_name, expected) {
+                    fail .MismatchedClosingTag { at: tok.offset }
+                }
+                let _ = stack.pop() ?? expected
+            },
+            .Text | .CData => {},
+        }
+    }
+}
+
+/// Fast zero-copy leaf text reader: if `open_tok` contains plain text without entities,
+/// CDATA, comments, or child elements, consumes the matching closing tag and returns
+/// `.Some(span)`. Otherwise leaves `it` unchanged and returns `.None`.
+@inline
+priv fn try_read_simple_text_span(src: [u8], mut it: XmlTokenIter, open_tok: XmlToken) -> Option<ByteSpan> fails { TmxError } {
+    if open_tok.kind == .Empty {
+        return .Some(ByteSpan { start: it.pos, end: it.pos })
+    }
+    let n: u64 = it.end
+    let start: u64 = it.pos
+    let hit: u64 = std.bytes.find_byte2(src, start, n, 60u8, 38u8)
+    if hit >= n {
+        fail .UnexpectedEof { at: open_tok.offset }
+    }
+    if src[hit] == 38u8 {
+        return .None
+    }
+    if hit + 2u64 >= n || src[hit + 1u64] != 47u8 {
+        return .None
+    }
+    let flen: u64 = open_tok.full_name.end - open_tok.full_name.start
+    if hit + 2u64 + flen < n && src[hit + 2u64 + flen] == 62u8 {
+        let cand: ByteSpan = ByteSpan { start: hit + 2u64, end: hit + 2u64 + flen }
+        if spans_eq(src, cand, open_tok.full_name) {
+            it.pos = hit + 3u64 + flen
+            return .Some(ByteSpan { start, end: hit })
+        }
+    }
+    let (close_full, _, after_name) = scan_qname_at(src, hit + 2u64, n)?
+    let q: u64 = after_name
+    while q < n && is_xml_ws(src[q]) {
+        q += 1u64
+    }
+    if q >= n || src[q] != 62u8 {
+        fail .MalformedXml { at: q }
+    }
+    if !spans_eq(src, close_full, open_tok.full_name) {
+        fail .MismatchedClosingTag { at: hit }
+    }
+    it.pos = q + 1u64
+    .Some(ByteSpan { start, end: hit })
+}
+
+/// Read text/CDATA content of `open_tok` (consuming its matching closing tag and skipping
+/// any unexpected child elements), returning an owned `str`.
+priv fn read_element_text_owned(src: [u8], mut it: XmlTokenIter, open_tok: XmlToken, depth: u64, max_depth: u64) -> str fails { TmxError } {
+    if open_tok.kind == .Empty {
+        return ""
+    }
+    if try_read_simple_text_span(src, mut it, open_tok)? is .Some(sp) {
+        if sp.end <= sp.start {
+            return ""
+        }
+        try {
+            return std.bytes.to_str(src[sp.start..sp.end])?
+        } catch {
+            std.Malformed { at } => fail .InvalidUtf8 { at: sp.start + at },
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    loop {
+        let .Some(tok) = it.next()? else {
+            fail .UnexpectedEof { at: open_tok.offset }
+        }
+        match tok.kind {
+            .Text => {
+                unescape_xml_into(src, tok.body.start, tok.body.end, mut out)?
+            },
+            .CData => {
+                out.push_bytes(src[tok.body.start..tok.body.end])
+            },
+            .Start => {
+                skip_element_body(src, mut it, tok, depth + 1u64, max_depth)?
+            },
+            .Empty => {},
+            .End => {
+                if !spans_eq(src, tok.full_name, open_tok.full_name) {
+                    fail .MismatchedClosingTag { at: tok.offset }
+                }
+                break
+            },
+        }
+    }
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { at } => fail .InvalidUtf8 { at: open_tok.offset + at },
+    }
+}
+
+/// Read raw/unescaped byte payload of `<data>` or `<chunk>` into `out` (slow path when CDATA/entities exist).
+priv fn read_element_bytes_slow(
+    src: [u8],
+    mut it: XmlTokenIter,
+    open_tok: XmlToken,
+    depth: u64,
+    max_depth: u64,
+) -> std.bytes.Bytes fails { TmxError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    if open_tok.kind == .Empty {
+        return out
+    }
+    loop {
+        let .Some(tok) = it.next()? else {
+            fail .UnexpectedEof { at: open_tok.offset }
+        }
+        match tok.kind {
+            .Text => {
+                unescape_xml_into(src, tok.body.start, tok.body.end, mut out)?
+            },
+            .CData => {
+                out.push_bytes(src[tok.body.start..tok.body.end])
+            },
+            .Start => {
+                skip_element_body(src, mut it, tok, depth + 1u64, max_depth)?
+            },
+            .Empty => {},
+            .End => {
+                if !spans_eq(src, tok.full_name, open_tok.full_name) {
+                    fail .MismatchedClosingTag { at: tok.offset }
+                }
+                break
+            },
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Numeric, Boolean & Color Span Parsers
+// ---------------------------------------------------------------------------
+
+/// Parse unsigned decimal `u32` directly from `src[sp.start..sp.end]` with zero heap allocations.
+@inline
+pub fn parse_u32_span(src: [u8], sp: ByteSpan) -> u32 fails { TmxError } {
+    if sp.end <= sp.start {
+        fail .InvalidNumber { at: sp.start }
+    }
+    let acc: u64 = 0u64
+    let p: u64 = sp.start
+    while p < sp.end {
+        let b: u8 = src[p]
+        if b < 48u8 || b > 57u8 {
+            fail .InvalidNumber { at: p }
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        if acc > 4_294_967_295u64 {
+            fail .InvalidNumber { at: p }
+        }
+        p += 1u64
+    }
+    acc.to_u32()
+}
+
+/// Parse signed decimal `i32` directly from `src[sp.start..sp.end]` with zero heap allocations.
+@inline
+pub fn parse_i32_span(src: [u8], sp: ByteSpan) -> i32 fails { TmxError } {
+    if sp.end <= sp.start {
+        fail .InvalidNumber { at: sp.start }
+    }
+    let p: u64 = sp.start
+    let neg: bool = false
+    if src[p] == 45u8 {
+        neg = true
+        p += 1u64
+    } else if src[p] == 43u8 {
+        p += 1u64
+    }
+    if p >= sp.end {
+        fail .InvalidNumber { at: sp.start }
+    }
+    let acc: u64 = 0u64
+    let limit: u64 = if neg { 2_147_483_648u64 } else { 2_147_483_647u64 }
+    while p < sp.end {
+        let b: u8 = src[p]
+        if b < 48u8 || b > 57u8 {
+            fail .InvalidNumber { at: p }
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        if acc > limit {
+            fail .InvalidNumber { at: p }
+        }
+        p += 1u64
+    }
+    if neg {
+        if acc == 2_147_483_648u64 {
+            -2_147_483_648i32
+        } else {
+            -(acc.to_i32())
+        }
+    } else {
+        acc.to_i32()
+    }
+}
+
+/// Parse finite `f32` directly from `src[sp.start..sp.end]` with zero heap allocations.
+@inline
+pub fn parse_f32_span(src: [u8], sp: ByteSpan) -> f32 fails { TmxError } {
+    if sp.end <= sp.start {
+        fail .InvalidNumber { at: sp.start }
+    }
+    let v64: f64 = try {
+        std.num.parse_f64_bytes(src[sp.start..sp.end])?
+    } catch {
+        std.Malformed { at } => fail .InvalidNumber { at: sp.start + at },
+    }
+    let v: f32 = v64.to_f32()
+    if !v.is_finite() {
+        fail .InvalidNumber { at: sp.start }
+    }
+    v
+}
+
+/// Parse Tiled hex color `#RRGGBB` / `RRGGBB` or `#AARRGGBB` / `AARRGGBB` with zero allocations.
+@inline
+pub fn parse_color_span(src: [u8], sp: ByteSpan) -> Color fails { TmxError } {
+    let s: u64 = sp.start
+    let e: u64 = sp.end
+    if s < e && src[s] == 35u8 {
+        s += 1u64
+    }
+    let len: u64 = e - s
+    if len == 6u64 {
+        let r: u8 = parse_hex_byte(src, s)?
+        let g: u8 = parse_hex_byte(src, s + 2u64)?
+        let b: u8 = parse_hex_byte(src, s + 4u64)?
+        return Color { alpha: 0xFFu8, red: r, green: g, blue: b }
+    }
+    if len == 8u64 {
+        let a: u8 = parse_hex_byte(src, s)?
+        let r: u8 = parse_hex_byte(src, s + 2u64)?
+        let g: u8 = parse_hex_byte(src, s + 4u64)?
+        let b: u8 = parse_hex_byte(src, s + 6u64)?
+        return Color { alpha: a, red: r, green: g, blue: b }
+    }
+    fail .InvalidColor { at: sp.start }
+}
+
+/// Parse two ASCII hex digits into one byte.
+@inline(always)
+priv fn parse_hex_byte(src: [u8], pos: u64) -> u8 fails { TmxError } {
+    let hi: u8 = hex_nibble(src[pos], pos)?
+    let lo: u8 = hex_nibble(src[pos + 1u64], pos + 1u64)?
+    (hi << 4u8) | lo
+}
+
+/// Convert a single ASCII hex digit into `0..=15`.
+@inline(always)
+priv fn hex_nibble(b: u8, at: u64) -> u8 fails { TmxError } {
+    if b >= 48u8 && b <= 57u8 {
+        b - 48u8
+    } else if b >= 65u8 && b <= 70u8 {
+        b - 55u8
+    } else if b >= 97u8 && b <= 102u8 {
+        b - 87u8
+    } else {
+        fail .InvalidColor { at }
+    }
+}
+
+/// Parse `Color` from a UTF-8 byte slice (public helper).
+pub fn parse_color(bytes: [u8]) -> Color fails { TmxError } {
+    parse_color_span(bytes, ByteSpan { start: 0u64, end: bytes.len() })?
+}
+
+// ---------------------------------------------------------------------------
+// XML Writer Formatting & Escaping Helpers
+// ---------------------------------------------------------------------------
+
+/// Append XML-escaped text (`&`, `<`, `>`, `"`, `'`) into `out`.
+pub fn push_xml_escaped(mut out: std.bytes.Bytes, s: str) {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bs[i]
+        if b == 38u8 || b == 60u8 || b == 62u8 || b == 34u8 || b == 39u8 {
+            if i > seg_start {
+                out.push_bytes(bs[seg_start..i])
+            }
+            if b == 38u8 {
+                out.push_str("&amp;")
+            } else if b == 60u8 {
+                out.push_str("&lt;")
+            } else if b == 62u8 {
+                out.push_str("&gt;")
+            } else if b == 34u8 {
+                out.push_str("&quot;")
+            } else {
+                out.push_str("&apos;")
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if seg_start < n {
+        out.push_bytes(bs[seg_start..n])
+    }
+}
+
+/// Append unsigned `u64` in decimal ASCII into `out`.
+pub fn push_u64_ascii(mut out: std.bytes.Bytes, v: u64) {
+    if v == 0u64 {
+        out.push_byte(48u8)
+        return
+    }
+    let buf: [u8; 20] = [0u8; 20]
+    let len: u64 = 0u64
+    let rem: u64 = v
+    while rem > 0u64 {
+        buf[len] = (48u64 + (rem % 10u64)).to_u8()
+        rem /= 10u64
+        len += 1u64
+    }
+    let i: u64 = len
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(buf[i])
+    }
+}
+
+/// Append signed `i32` in decimal ASCII into `out`.
+pub fn push_i32_ascii(mut out: std.bytes.Bytes, v: i32) {
+    if v < 0i32 {
+        out.push_byte(45u8)
+        let mag: u64 = (-(v.to_i64())).to_u64()
+        push_u64_ascii(mut out, mag)
+    } else {
+        push_u64_ascii(mut out, v.to_u64())
+    }
+}
+
+/// Append `f32` in canonical shortest decimal ASCII into `out`.
+pub fn push_f32_ascii(mut out: std.bytes.Bytes, v: f32) {
+    let tmp: str = ""
+    std.text.push_f64_shortest(mut tmp, v.to_f64())
+    out.push_str(tmp)
+}
+
+/// Lowercase hexadecimal digits table.
+priv const HEX_LOWER: [u8; 16] = [
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+    56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+]
+
+/// Append hex byte as two lowercase ASCII hex characters.
+@inline(always)
+priv fn push_hex_byte(mut out: std.bytes.Bytes, b: u8) {
+    out.push_byte(HEX_LOWER[(b >> 4u8).to_u64()])
+    out.push_byte(HEX_LOWER[(b & 0x0Fu8).to_u64()])
+}
+
+/// Append `Color` as `#rrggbb` (when `alpha == 255`) or `#aarrggbb`.
+pub fn push_color_hex(mut out: std.bytes.Bytes, c: Color) {
+    out.push_byte(35u8)
+    if c.alpha != 0xFFu8 {
+        push_hex_byte(mut out, c.alpha)
+    }
+    push_hex_byte(mut out, c.red)
+    push_hex_byte(mut out, c.green)
+    push_hex_byte(mut out, c.blue)
+}

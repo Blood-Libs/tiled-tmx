@@ -1,0 +1,104 @@
+/// Zero-allocation error taxonomy (`TmxError`) and checked arithmetic helpers
+/// shared across XML scanning, tile data codecs, TMX/TSX parsing, and canonical writing.
+///
+/// Every error variant is `@derive(Copy, Eq, Show)` so zero-allocation scanners and
+/// `@budget(max_heap_allocs: 0)` callers remain heap-free on both success and error paths.
+namespace tiled_tmx
+
+/// All recoverable parsing, decompression, validation, and writing errors for TMX/TSX files.
+@derive(Copy, Eq, Show)
+pub enum TmxError {
+    /// Input byte slice was empty.
+    EmptyInput
+    /// Input contained invalid UTF-8 bytes at byte offset `at`.
+    InvalidUtf8 { pub at: u64 }
+    /// Input ended prematurely before an open XML construct or binary stream finished.
+    UnexpectedEof { pub at: u64 }
+    /// Malformed XML syntax encountered at byte offset `at`.
+    MalformedXml { pub at: u64 }
+    /// Closing XML tag name did not match its corresponding opening tag at byte offset `at`.
+    MismatchedClosingTag { pub at: u64 }
+    /// Invalid or unsupported XML entity or character reference at byte offset `at`.
+    InvalidEntity { pub at: u64 }
+    /// XML element or nested group/property depth exceeded the configured limit.
+    NestingLimitExceeded { pub at: u64 }
+    /// Document root tag was not the expected `<map>` or `<tileset>` element.
+    UnexpectedRootTag { pub at: u64 }
+    /// Required XML attribute was absent on the element starting at byte offset `at`.
+    MissingAttribute { pub at: u64 }
+    /// XML attribute contained an unrecognized or invalid value at byte offset `at`.
+    InvalidAttribute { pub at: u64 }
+    /// Numeric attribute or text could not be parsed or overflowed its target type.
+    InvalidNumber { pub at: u64 }
+    /// Color string was not valid `#RRGGBB` or `#AARRGGBB` hexadecimal.
+    InvalidColor { pub at: u64 }
+    /// Tile `<data>` declared an unsupported or invalid `encoding` attribute.
+    InvalidEncoding { pub at: u64 }
+    /// Tile `<data>` declared an unsupported or incompatible `compression` attribute.
+    InvalidCompression { pub at: u64 }
+    /// Base64 tile payload contained an illegal byte, truncated quantum, or malformed padding.
+    InvalidBase64 { pub at: u64 }
+    /// Decoded tile data byte/tile count did not match expected layout (`% 4 != 0` or too few tiles).
+    InvalidTileDataLength { pub expected: u64, pub actual: u64 }
+    /// Zlib (RFC 1950) header was truncated, had invalid CM/CINFO/FCHECK, or set unsupported FDICT.
+    InvalidZlibHeader { pub at: u64 }
+    /// Gzip (RFC 1952) header magic, method, reserved flags, or optional fields were invalid.
+    InvalidGzipHeader { pub at: u64 }
+    /// Raw DEFLATE (RFC 1951) stream was corrupted, truncated, or had an out-of-range back-reference.
+    InvalidDeflateStream { pub at: u64 }
+    /// Dynamic Huffman code-length table failed Kraft inequality or RFC 1951 validity checks.
+    InvalidHuffmanTable
+    /// Adler-32 (zlib) or CRC-32 / ISIZE (gzip) trailer did not match the inflated output.
+    ChecksumMismatch { pub expected: u32, pub actual: u32 }
+    /// Decompressed byte length or tile count exceeded the anti-zip-bomb safety budget.
+    DecompressionLimitExceeded { pub limit: u64 }
+    /// `<property>` declared an unknown `type` attribute.
+    InvalidPropertyType { pub at: u64 }
+    /// `<property>` value could not be parsed for its declared type.
+    InvalidPropertyValue { pub at: u64 }
+    /// `<polygon>` or `<polyline>` `points` attribute was malformed.
+    InvalidPoints { pub at: u64 }
+    /// Tileset metadata was invalid (e.g., zero tile dimensions for a spritesheet image).
+    InvalidTileset { pub at: u64 }
+    /// Infinite map `<chunk>` coordinates plus dimensions overflowed `i32`.
+    ChunkCoordinateOverflow { pub at: u64 }
+    /// Checked arithmetic overflowed `u64` or `u32`.
+    IntegerOverflow
+    /// Writer received an unsupported configuration (e.g., invalid encoding/compression combination).
+    InvalidWriterInput
+}
+
+/// Checked unsigned addition `a + b` returning `TmxError.IntegerOverflow` on overflow.
+@inline(always)
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { TmxError } {
+    if b > std.u64.MAX - a {
+        fail .IntegerOverflow
+    }
+    a + b
+}
+
+/// Checked unsigned multiplication `a * b` returning `TmxError.IntegerOverflow` on overflow.
+@inline(always)
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { TmxError } {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > std.u64.MAX / b {
+        fail .IntegerOverflow
+    }
+    a * b
+}
+
+/// Floor integer division `floor(a / b)` for positive `b` (used for negative infinite-map coordinates).
+@inline(always)
+pub fn floor_div_i32(a: i32, b: i32) -> i32 {
+    let d: i32 = a / b
+    let r: i32 = a % b
+    if r == 0i32 {
+        d
+    } else if (a < 0i32) != (b < 0i32) {
+        d - 1i32
+    } else {
+        d
+    }
+}

@@ -1,0 +1,14 @@
+/// Pure Blood Tiled Map Editor `.tmx` (XML) and `.tsx` (Tileset XML) codec over `[u8]`:
+/// zero-allocation streaming XML scanner (`XmlTokenIter`), zero-allocation CSV GID iterator
+/// (`CsvGidIter`), zero-allocation `scan_tmx_summary`, RFC 4648 Base64, pure Blood RFC 1951
+/// DEFLATE / RFC 1950 Zlib / RFC 1952 Gzip decompression with Adler-32 / CRC-32 and
+/// anti-zip-bomb bounds, complete finite & infinite (`<chunk>`) map/tileset/layer/object/property
+/// model, and canonical `TmxWriter` (CSV, Base64, Base64+Zlib).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "tiled_tmx"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

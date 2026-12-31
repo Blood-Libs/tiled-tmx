@@ -1,0 +1,504 @@
+/// End-to-end unit tests for TMX & TSX parsing and `TmxWriter` round-tripping:
+/// - Orthogonal, Isometric, Staggered, Hexagonal, and Oblique maps
+/// - Finite and Infinite (`<chunk>`) layers in CSV, Base64 raw, Base64+Zlib, Base64+Gzip, and XML
+/// - All 4 layer kinds: `TileLayer`, `ObjectGroup`, `ImageLayer`, and nested recursive `GroupLayer`
+/// - All 7+ object shapes: `Rect`, `Ellipse`, `Capsule`, `Point`, `Polygon`, `Polyline`, `Text`, + Tile GID
+/// - All 9 typed `PropertyValue` variants (including multiline strings, `List`, and nested `Class`)
+/// - Inline tilesets, external `.tsx` references, standalone `.tsx` (animations, collisions, image collections)
+/// - Error / corruption rejection with zero traps
+namespace tiled_tmx
+
+priv fn assert_fail<T>(res: Result<T, TmxError>) {
+    match res {
+        .Ok(_) => assert false,
+        .Err(_) => {},
+    }
+}
+
+test "parse_orthogonal_csv_full_features_and_writer_roundtrip" {
+    let tb: std.bytes.Bytes = std.bytes.Bytes.new()
+    tb.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    tb.push_str("<map version=\"1.10\" tiledversion=\"1.11.0\" orientation=\"orthogonal\" renderorder=\"right-down\"")
+    tb.push_str(" width=\"4\" height=\"3\" tilewidth=\"16\" tileheight=\"16\" infinite=\"0\"")
+    tb.push_str(" backgroundcolor=\"#80112233\" class=\"overworld\" nextlayerid=\"9\" nextobjectid=\"20\">\n")
+    tb.push_str(" <editorsettings><chunksize width=\"16\" height=\"16\"/></editorsettings>\n")
+    tb.push_str(" <properties>\n")
+    tb.push_str("  <property name=\"title\" value=\"Hero&apos;s Keep &amp; Garden\"/>\n")
+    tb.push_str("  <property name=\"notes\">Line 1\nLine 2</property>\n")
+    tb.push_str("  <property name=\"level\" type=\"int\" value=\"-42\"/>\n")
+    tb.push_str("  <property name=\"gravity\" type=\"float\" value=\"9.5\"/>\n")
+    tb.push_str("  <property name=\"pvp\" type=\"bool\" value=\"true\"/>\n")
+    tb.push_str("  <property name=\"ambient\" type=\"color\" value=\"#ff224466\"/>\n")
+    tb.push_str("  <property name=\"bgm\" type=\"file\" value=\"audio/keep.ogg\"/>\n")
+    tb.push_str("  <property name=\"spawn_ref\" type=\"object\" value=\"11\"/>\n")
+    tb.push_str("  <property name=\"tags\" type=\"list\">\n")
+    tb.push_str("   <item type=\"string\" value=\"castle\"/>\n")
+    tb.push_str("   <item type=\"int\" value=\"7\"/>\n")
+    tb.push_str("  </property>\n")
+    tb.push_str("  <property name=\"meta\" type=\"class\" propertytype=\"ZoneConfig\">\n")
+    tb.push_str("   <properties>\n")
+    tb.push_str("    <property name=\"boss\" type=\"bool\" value=\"false\"/>\n")
+    tb.push_str("    <property name=\"tier\" type=\"int\" value=\"3\"/>\n")
+    tb.push_str("   </properties>\n")
+    tb.push_str("  </property>\n")
+    tb.push_str(" </properties>\n")
+    tb.push_str(" <tileset firstgid=\"1\" name=\"terrain\" class=\"world\" tilewidth=\"16\" tileheight=\"16\"")
+    tb.push_str(" spacing=\"1\" margin=\"2\" tilecount=\"16\" columns=\"4\" tilerendersize=\"grid\"")
+    tb.push_str(" fillmode=\"preserve-aspect-fit\" objectalignment=\"center\">\n")
+    tb.push_str("  <tileoffset x=\"-2\" y=\"4\"/>\n")
+    tb.push_str("  <transformations hflip=\"1\" vflip=\"0\" rotate=\"1\" preferuntransformed=\"1\"/>\n")
+    tb.push_str("  <properties><property name=\"atlas\" value=\"main\"/></properties>\n")
+    tb.push_str("  <image source=\"terrain.png\" trans=\"ff00ff\" width=\"71\" height=\"71\"/>\n")
+    tb.push_str("  <tile id=\"2\" class=\"water\" probability=\"0.5\">\n")
+    tb.push_str("   <properties><property name=\"swim\" type=\"bool\" value=\"true\"/></properties>\n")
+    tb.push_str("   <objectgroup draworder=\"index\" color=\"#00ff00\">\n")
+    tb.push_str("    <object id=\"1\" x=\"2\" y=\"2\" width=\"12\" height=\"12\"/>\n")
+    tb.push_str("   </objectgroup>\n")
+    tb.push_str("   <animation>\n")
+    tb.push_str("    <frame tileid=\"2\" duration=\"150\"/>\n")
+    tb.push_str("    <frame tileid=\"3\" duration=\"150\"/>\n")
+    tb.push_str("   </animation>\n")
+    tb.push_str("  </tile>\n")
+    tb.push_str(" </tileset>\n")
+    tb.push_str(" <tileset firstgid=\"17\" source=\"props.tsx\"/>\n")
+    tb.push_str(" <layer id=\"1\" name=\"Ground\" width=\"4\" height=\"3\" opacity=\"0.75\" offsetx=\"4\" offsety=\"-2\" parallaxx=\"0.5\" parallaxy=\"1.25\" mode=\"multiply\" tintcolor=\"#ccffffff\">\n")
+    tb.push_str("  <data encoding=\"csv\">\n")
+    tb.push_str("1,2,2147483651,0,\n")
+    tb.push_str("1073741828,536870917,17,18,\n")
+    tb.push_str("0,3221225489,1,2\n")
+    tb.push_str("  </data>\n")
+    tb.push_str(" </layer>\n")
+    tb.push_str(" <objectgroup id=\"2\" name=\"Entities\" color=\"#ffaa00\" draworder=\"index\">\n")
+    tb.push_str("  <object id=\"10\" name=\"box\" type=\"solid\" x=\"10\" y=\"20\" width=\"32\" height=\"16\" rotation=\"45\" opacity=\"0.5\" visible=\"0\"/>\n")
+    tb.push_str("  <object id=\"11\" name=\"orb\" x=\"50\" y=\"60\" width=\"24\" height=\"24\"><ellipse/></object>\n")
+    tb.push_str("  <object id=\"12\" name=\"pill\" x=\"70\" y=\"80\" width=\"16\" height=\"32\"><capsule/></object>\n")
+    tb.push_str("  <object id=\"13\" name=\"spawn\" x=\"100\" y=\"120\"><point/></object>\n")
+    tb.push_str("  <object id=\"14\" name=\"zone\" x=\"0\" y=\"0\"><polygon points=\"0,0 32,0 32,16 0,16\"/></object>\n")
+    tb.push_str("  <object id=\"15\" name=\"path\" x=\"8\" y=\"8\"><polyline points=\"0,0 16,8 32,-4\"/></object>\n")
+    tb.push_str("  <object id=\"16\" name=\"sign\" x=\"12\" y=\"24\" width=\"80\" height=\"20\">\n")
+    tb.push_str("   <text fontfamily=\"Monospace\" pixelsize=\"14\" wrap=\"1\" color=\"#ff112233\" bold=\"1\" italic=\"1\" underline=\"1\" strikeout=\"1\" kerning=\"0\" halign=\"center\" valign=\"bottom\">Hello &amp; Welcome!</text>\n")
+    tb.push_str("  </object>\n")
+    tb.push_str("  <object id=\"17\" name=\"crate\" gid=\"2147483650\" x=\"64\" y=\"64\" width=\"16\" height=\"16\"/>\n")
+    tb.push_str(" </objectgroup>\n")
+    tb.push_str(" <imagelayer id=\"3\" name=\"Backdrop\" repeatx=\"1\" repeaty=\"0\">\n")
+    tb.push_str("  <image source=\"sky.png\" width=\"512\" height=\"256\"/>\n")
+    tb.push_str(" </imagelayer>\n")
+    tb.push_str(" <group id=\"4\" name=\"NestedGroup\" locked=\"1\">\n")
+    tb.push_str("  <properties><property name=\"group_flag\" type=\"bool\" value=\"true\"/></properties>\n")
+    tb.push_str("  <group id=\"5\" name=\"InnerGroup\">\n")
+    tb.push_str("   <layer id=\"6\" name=\"Detail\" width=\"2\" height=\"2\">\n")
+    tb.push_str("    <data encoding=\"csv\">1,0,0,18</data>\n")
+    tb.push_str("   </layer>\n")
+    tb.push_str("  </group>\n")
+    tb.push_str(" </group>\n")
+    tb.push_str("</map>\n")
+
+    let m: Map = parse_tmx(tb.view_of())?
+    assert m.version == "1.10"
+    assert m.tiledversion == "1.11.0"
+    assert m.orientation == .Orthogonal
+    assert m.renderorder == .RightDown
+    assert m.width == 4u32 && m.height == 3u32
+    assert m.tilewidth == 16u32 && m.tileheight == 16u32
+    assert !m.infinite
+    assert m.backgroundcolor == .Some(Color.argb(0x80u8, 0x11u8, 0x22u8, 0x33u8))
+    assert m.user_type == "overworld"
+    assert m.properties.len() == 10u64
+
+    // Verify typed properties
+    assert m.properties[0u64].value == .String("Hero's Keep & Garden")
+    assert m.properties[1u64].value == .String("Line 1\nLine 2")
+    assert m.properties[2u64].value == .Int(-42i32)
+    assert m.properties[3u64].value == .Float(9.5f32)
+    assert m.properties[4u64].value == .Bool(true)
+    assert m.properties[5u64].value == .Color(Color.argb(0xFFu8, 0x22u8, 0x44u8, 0x66u8))
+    assert m.properties[6u64].value == .File("audio/keep.ogg")
+    assert m.properties[7u64].value == .Object(11u32)
+    match m.properties[8u64].value {
+        .List(items) => {
+            assert items.len() == 2u64
+            assert items[0u64] == .String("castle")
+            assert items[1u64] == .Int(7i32)
+        },
+        _ => assert false,
+    }
+    match m.properties[9u64].value {
+        .Class { property_type, properties } => {
+            assert property_type == "ZoneConfig"
+            assert properties.len() == 2u64
+            assert properties[0u64].value == .Bool(false)
+            assert properties[1u64].value == .Int(3i32)
+        },
+        _ => assert false,
+    }
+
+    // Tilesets: 1 inline + 1 external
+    assert m.tilesets.len() == 2u64
+    let ts0: view Tileset = m.tilesets[0u64]
+    assert ts0.firstgid == 1u32
+    assert !ts0.is_external()
+    assert ts0.name == "terrain"
+    assert ts0.spacing == 1u32 && ts0.margin == 2u32
+    assert ts0.offset_x == -2i32 && ts0.offset_y == 4i32
+    assert ts0.tile_render_size == .Grid
+    assert ts0.fill_mode == .PreserveAspectFit
+    assert ts0.object_alignment == .Center
+    assert ts0.transformations.hflip && !ts0.transformations.vflip && ts0.transformations.rotate && ts0.transformations.prefer_untransformed
+    let .Some(td2) = ts0.find_tile(2u32) else { assert false; return }
+    assert td2.user_type == "water"
+    assert td2.probability == 0.5f32
+    let .Some(anim) = td2.animation else { assert false; return }
+    assert anim.len() == 2u64 && anim[0u64].tile_id == 2u32 && anim[1u64].duration == 150u32
+    let .Some(col) = td2.collision else { assert false; return }
+    assert col.objects.len() == 1u64
+
+    assert m.tilesets[1u64].firstgid == 17u32
+    assert m.tilesets[1u64].is_external()
+    assert m.tilesets[1u64].source == .Some("props.tsx")
+
+    // Layer 0: TileLayer
+    assert m.layers.len() == 4u64
+    assert count_layers_recursive(m.layers.view_of()) == 6u64
+    assert m.layers[0u64].blend_mode == "multiply"
+    match m.layers[0u64].kind {
+        .Tile(.Finite(fl)) => {
+            assert fl.width == 4u32 && fl.height == 3u32
+            let .Some(t00) = fl.get_tile(0i32, 0i32) else { assert false; return }
+            assert t00.tileset_index == 0u32 && t00.id == 0u32 && !t00.flip_h
+            let .Some(t20) = fl.get_tile(2i32, 0i32) else { assert false; return }
+            assert t20.tileset_index == 0u32 && t20.id == 2u32 && t20.flip_h
+            assert fl.get_tile(3i32, 0i32) is .None
+            let .Some(t21) = fl.get_tile(2i32, 1i32) else { assert false; return }
+            assert t21.tileset_index == 1u32 && t21.id == 0u32
+            let .Some(t12) = fl.get_tile(1i32, 2i32) else { assert false; return }
+            assert t12.tileset_index == 1u32 && t12.id == 0u32 && t12.flip_h && t12.flip_v
+        },
+        _ => assert false,
+    }
+
+    // Layer 1: ObjectGroup with all 7+ object shapes + tile object
+    match m.layers[1u64].kind {
+        .ObjectGroup(og) => {
+            assert og.draw_order == .Index
+            assert og.objects.len() == 8u64
+            assert !og.objects[0u64].visible && og.objects[0u64].rotation == 45.0f32
+            assert og.objects[1u64].shape == .Ellipse { width: 24.0f32, height: 24.0f32 }
+            assert og.objects[2u64].shape == .Capsule { width: 16.0f32, height: 32.0f32 }
+            assert og.objects[3u64].shape == .Point
+            match og.objects[4u64].shape {
+                .Polygon { points } => assert points.len() == 4u64 && points[2u64] == Point { x: 32.0f32, y: 16.0f32 },
+                _ => assert false,
+            }
+            match og.objects[5u64].shape {
+                .Polyline { points } => assert points.len() == 3u64 && points[2u64] == Point { x: 32.0f32, y: -4.0f32 },
+                _ => assert false,
+            }
+            match og.objects[6u64].shape {
+                .Text { width, height, text } => {
+                    assert width == 80.0f32 && height == 20.0f32
+                    assert text.font_family == "Monospace" && text.pixel_size == 14u32
+                    assert text.wrap && text.bold && text.italic && text.underline && text.strikeout && !text.kerning
+                    assert text.halign == .Center && text.valign == .Bottom
+                    assert text.text == "Hello & Welcome!"
+                },
+                _ => assert false,
+            }
+            let .Some(ot) = og.objects[7u64].tile else { assert false; return }
+            assert ot.tileset_index == 0u32 && ot.id == 1u32 && ot.flip_h
+        },
+        _ => assert false,
+    }
+
+    // Layer 2: ImageLayer
+    match m.layers[2u64].kind {
+        .Image(im) => {
+            assert im.repeat_x && !im.repeat_y
+            let .Some(img) = im.image else { assert false; return }
+            assert img.source == "sky.png" && img.width == 512i32 && img.height == 256i32
+        },
+        _ => assert false,
+    }
+
+    // Layer 3: Recursive GroupLayer
+    assert m.layers[3u64].locked
+    match m.layers[3u64].kind {
+        .Group(g) => {
+            assert g.layers.len() == 1u64
+            match g.layers[0u64].kind {
+                .Group(ig) => {
+                    assert ig.layers.len() == 1u64
+                    assert ig.layers[0u64].name == "Detail"
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    // Writer round-trip in CSV, Base64 raw, Base64+Zlib, and Base64+Gzip!
+    let w_csv: Vec<u8> = TmxWriter.csv().write_map(m)?
+    let m_csv: Map = parse_tmx(w_csv.view_of())?
+    assert m_csv == m
+
+    let w_b64: Vec<u8> = TmxWriter.base64().write_map(m)?
+    let m_b64: Map = parse_tmx(w_b64.view_of())?
+    assert m_b64.width == m.width && m_b64.layers.len() == m.layers.len()
+    assert m_b64.properties == m.properties
+
+    let w_zlib: Vec<u8> = TmxWriter.base64_zlib().write_map(m)?
+    let m_zlib: Map = parse_tmx(w_zlib.view_of())?
+    match m_zlib.layers[0u64].kind {
+        .Tile(.Finite(fl)) => {
+            assert fl.encoding == .Base64 && fl.compression == .Zlib
+            let .Some(t20) = fl.get_tile(2i32, 0i32) else { assert false; return }
+            assert t20.id == 2u32 && t20.flip_h
+        },
+        _ => assert false,
+    }
+
+    let w_gzip: Vec<u8> = TmxWriter.base64_gzip().write_map(m)?
+    let m_gzip: Map = parse_tmx(w_gzip.view_of())?
+    match m_gzip.layers[0u64].kind {
+        .Tile(.Finite(fl)) => {
+            assert fl.encoding == .Base64 && fl.compression == .Gzip
+            let .Some(t12) = fl.get_tile(1i32, 2i32) else { assert false; return }
+            assert t12.tileset_index == 1u32 && t12.id == 0u32 && t12.flip_h && t12.flip_v
+        },
+        _ => assert false,
+    }
+}
+
+test "parse_isometric_staggered_hexagonal_and_oblique" {
+    let hb: std.bytes.Bytes = std.bytes.Bytes.new()
+    hb.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    hb.push_str("<map version=\"1.10\" orientation=\"hexagonal\" renderorder=\"left-up\"")
+    hb.push_str(" width=\"2\" height=\"2\" tilewidth=\"64\" tileheight=\"64\"")
+    hb.push_str(" hexsidelength=\"32\" staggeraxis=\"x\" staggerindex=\"even\">\n")
+    hb.push_str(" <tileset firstgid=\"1\" name=\"hex\" tilewidth=\"64\" tileheight=\"64\" tilecount=\"8\" columns=\"4\">\n")
+    hb.push_str("  <image source=\"hex.png\" width=\"256\" height=\"128\"/>\n")
+    hb.push_str(" </tileset>\n")
+    hb.push_str(" <layer id=\"1\" name=\"Hex\" width=\"2\" height=\"2\">\n")
+    hb.push_str("  <data encoding=\"csv\">1,268435459,0,4</data>\n")
+    hb.push_str(" </layer>\n")
+    hb.push_str("</map>\n")
+    let hm: Map = parse_tmx(hb.view_of())?
+    assert hm.orientation == .Hexagonal
+    assert hm.renderorder == .LeftUp
+    assert hm.hexsidelength == .Some(32i32)
+    assert hm.staggeraxis == .X
+    assert hm.staggerindex == .Even
+    match hm.layers[0u64].kind {
+        .Tile(.Finite(fl)) => {
+            let .Some(t10) = fl.get_tile(1i32, 0i32) else { assert false; return }
+            assert t10.id == 2u32 && t10.rotated_hex_120 && !t10.flip_h
+        },
+        _ => assert false,
+    }
+
+    let iso: Map = parse_tmx(
+        "<map version=\"1.10\" orientation=\"isometric\" width=\"4\" height=\"4\" tilewidth=\"64\" tileheight=\"32\"/>",
+    )?
+    assert iso.orientation == .Isometric
+
+    let stag: Map = parse_tmx(
+        "<map version=\"1.10\" orientation=\"staggered\" width=\"4\" height=\"4\" tilewidth=\"64\" tileheight=\"32\" staggeraxis=\"y\" staggerindex=\"odd\"/>",
+    )?
+    assert stag.orientation == .Staggered && stag.staggeraxis == .Y && stag.staggerindex == .Odd
+
+    let ob: Map = parse_tmx(
+        "<map version=\"1.10\" orientation=\"oblique\" width=\"4\" height=\"4\" tilewidth=\"32\" tileheight=\"32\" skewx=\"12\" skewy=\"-6\" parallaxoriginx=\"16\" parallaxoriginy=\"32\"/>",
+    )?
+    assert ob.orientation == .Oblique
+    assert ob.skew_x == 12i32 && ob.skew_y == -6i32
+    assert ob.parallax_origin_x == 16.0f32 && ob.parallax_origin_y == 32.0f32
+}
+
+test "parse_infinite_chunked_map_and_roundtrip" {
+    let ib: std.bytes.Bytes = std.bytes.Bytes.new()
+    ib.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    ib.push_str("<map version=\"1.10\" orientation=\"orthogonal\" width=\"16\" height=\"16\" tilewidth=\"32\" tileheight=\"32\" infinite=\"1\">\n")
+    ib.push_str(" <tileset firstgid=\"1\" name=\"ts\" tilewidth=\"32\" tileheight=\"32\" tilecount=\"16\" columns=\"4\">\n")
+    ib.push_str("  <image source=\"ts.png\" width=\"128\" height=\"128\"/>\n")
+    ib.push_str(" </tileset>\n")
+    ib.push_str(" <layer id=\"1\" name=\"World\" width=\"16\" height=\"16\">\n")
+    ib.push_str("  <data encoding=\"csv\">\n")
+    ib.push_str("   <chunk x=\"-2\" y=\"-2\" width=\"2\" height=\"2\">1,2,3,4</chunk>\n")
+    ib.push_str("   <chunk x=\"0\" y=\"0\" width=\"2\" height=\"2\">5,0,2147483654,7</chunk>\n")
+    ib.push_str("  </data>\n")
+    ib.push_str(" </layer>\n")
+    ib.push_str("</map>\n")
+
+    let m: Map = parse_tmx(ib.view_of())?
+    assert m.infinite
+    match m.layers[0u64].kind {
+        .Tile(.Infinite(inf)) => {
+            assert inf.chunks.len() == 2u64
+            let .Some(tn) = inf.get_tile(-2i32, -2i32) else { assert false; return }
+            assert tn.id == 0u32
+            let .Some(tn2) = inf.get_tile(-1i32, -1i32) else { assert false; return }
+            assert tn2.id == 3u32
+            assert inf.get_tile(1i32, 0i32) is .None
+            let .Some(tf) = inf.get_tile(0i32, 1i32) else { assert false; return }
+            assert tf.id == 5u32 && tf.flip_h
+            assert inf.get_tile(100i32, 100i32) is .None
+        },
+        _ => assert false,
+    }
+
+    let encoded: Vec<u8> = TmxWriter.base64_zlib().write_map(m)?
+    let m2: Map = parse_tmx(encoded.view_of())?
+    assert m2.infinite
+    match m2.layers[0u64].kind {
+        .Tile(.Infinite(inf2)) => {
+            assert inf2.encoding == .Base64 && inf2.compression == .Zlib
+            assert inf2.chunks.len() == 2u64
+            let .Some(tf) = inf2.get_tile(0i32, 1i32) else { assert false; return }
+            assert tf.id == 5u32 && tf.flip_h
+            let .Some(tn) = inf2.get_tile(-2i32, -2i32) else { assert false; return }
+            assert tn.id == 0u32
+        },
+        _ => assert false,
+    }
+}
+
+test "parse_standalone_tsx_spritesheet_and_image_collection" {
+    let b1: std.bytes.Bytes = std.bytes.Bytes.new()
+    b1.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    b1.push_str("<tileset version=\"1.10\" tiledversion=\"1.11.0\" name=\"inferred\" tilewidth=\"16\" tileheight=\"16\" spacing=\"1\" margin=\"2\">\n")
+    b1.push_str(" <image source=\"sheet.png\" width=\"71\" height=\"71\"/>\n")
+    b1.push_str(" <tile id=\"0\" type=\"grass\"/>\n")
+    b1.push_str("</tileset>\n")
+    let t1: Tileset = parse_tsx(b1.view_of())?
+    assert t1.firstgid == 0u32
+    assert t1.name == "inferred"
+    assert t1.columns == 4u32
+    assert t1.tilecount == 16u32
+    let rt1: Vec<u8> = write_tsx(t1)?
+    let t1_rt: Tileset = parse_tsx(rt1.view_of())?
+    assert t1_rt == t1
+
+    let b2: std.bytes.Bytes = std.bytes.Bytes.new()
+    b2.push_str("<tileset name=\"props\" tilewidth=\"64\" tileheight=\"64\">\n")
+    b2.push_str(" <tile id=\"0\" x=\"4\" y=\"8\" width=\"32\" height=\"32\">\n")
+    b2.push_str("  <image source=\"tree.png\" width=\"64\" height=\"64\"/>\n")
+    b2.push_str(" </tile>\n")
+    b2.push_str(" <tile id=\"5\">\n")
+    b2.push_str("  <image source=\"rock.png\" width=\"32\" height=\"32\"/>\n")
+    b2.push_str(" </tile>\n")
+    b2.push_str("</tileset>\n")
+    let t2: Tileset = parse_tsx(b2.view_of())?
+    assert t2.image is .None
+    assert t2.tilecount == 2u32
+    assert t2.tiles.len() == 2u64
+    assert t2.tiles[0u64].image_rect == .Some(ImageRect { x: 4i32, y: 8i32, width: 32i32, height: 32i32 })
+    assert t2.tiles[1u64].image_rect == .Some(ImageRect { x: 0i32, y: 0i32, width: 32i32, height: 32i32 })
+}
+
+test "parse_legacy_xml_tile_encoding" {
+    let xb: std.bytes.Bytes = std.bytes.Bytes.new()
+    xb.push_str("<map version=\"1.0\" orientation=\"orthogonal\" width=\"2\" height=\"2\" tilewidth=\"16\" tileheight=\"16\">\n")
+    xb.push_str(" <tileset firstgid=\"1\" name=\"s\" tilewidth=\"16\" tileheight=\"16\" tilecount=\"4\" columns=\"2\"/>\n")
+    xb.push_str(" <layer name=\"L\" width=\"2\" height=\"2\">\n")
+    xb.push_str("  <data><tile gid=\"1\"/><tile/><tile gid=\"2147483650\"/><tile gid=\"4\"/></data>\n")
+    xb.push_str(" </layer>\n")
+    xb.push_str("</map>\n")
+    let m: Map = parse_tmx(xb.view_of())?
+    match m.layers[0u64].kind {
+        .Tile(.Finite(fl)) => {
+            assert fl.encoding == .Xml
+            assert fl.get_tile(0i32, 0i32) is .Some(_)
+            assert fl.get_tile(1i32, 0i32) is .None
+            let .Some(t01) = fl.get_tile(0i32, 1i32) else { assert false; return }
+            assert t01.id == 1u32 && t01.flip_h
+        },
+        _ => assert false,
+    }
+}
+
+test "tmx_error_and_corruption_cases_zero_traps" {
+    assert_fail(try parse_tmx(""))
+    assert_fail(try parse_tmx("<tileset tilewidth=\"16\" tileheight=\"16\"/>"))
+    assert_fail(try parse_tsx("<map version=\"1.0\" orientation=\"orthogonal\" width=\"1\" height=\"1\" tilewidth=\"16\" tileheight=\"16\"/>"))
+    assert_fail(try parse_tmx("<map version=\"1.0\" width=\"1\" height=\"1\" tilewidth=\"16\" tileheight=\"16\"/>"))
+    assert_fail(try parse_tmx("<map version=\"1.0\" orientation=\"triangular\" width=\"1\" height=\"1\" tilewidth=\"16\" tileheight=\"16\"/>"))
+
+    let e1: str = "<map version=\"1.0\" orientation=\"orthogonal\" width=\"1\" height=\"1\" tilewidth=\"16\" tileheight=\"16\"><layer width=\"1\" height=\"1\"><data encoding=\"csv\" compression=\"zlib\">1</data></layer></map>"
+    assert_fail(try parse_tmx(e1))
+
+    let e2: str = "<map version=\"1.0\" orientation=\"orthogonal\" width=\"2\" height=\"2\" tilewidth=\"16\" tileheight=\"16\"><layer width=\"2\" height=\"2\"><data encoding=\"csv\">1,2</data></layer></map>"
+    assert_fail(try parse_tmx(e2))
+
+    let e3: str = "<map version=\"1.0\" orientation=\"orthogonal\" width=\"1\" height=\"1\" tilewidth=\"16\" tileheight=\"16\" infinite=\"1\"><layer width=\"1\" height=\"1\"><data encoding=\"csv\"><chunk x=\"2147483647\" y=\"0\" width=\"2\" height=\"1\">0,0</chunk></data></layer></map>"
+    assert_fail(try parse_tmx(e3))
+
+    assert_fail(try parse_tmx("<map version=\"1.0\" orientation=\"orthogonal\" width=\"1\" height=\"1\" tilewidth=\"16\" tileheight=\"16\"></wrong>"))
+    assert_fail(try parse_tmx("<map version=\"1.0\" orientation=\"orthogonal\" width=\"1\" height=\"1\" tilewidth=\"16\" tileheight=\"16\" backgroundcolor=\"#12345\"/>"))
+
+    let e4: str = "<map version=\"1.0\" orientation=\"orthogonal\" width=\"1\" height=\"1\" tilewidth=\"16\" tileheight=\"16\"><properties><property name=\"x\" type=\"matrix\" value=\"1\"/></properties></map>"
+    assert_fail(try parse_tmx(e4))
+
+    // End-to-end zip bomb inside a TMX zlib layer rejected cleanly under custom ParseLimits
+    let bomb_tmx: std.bytes.Bytes = std.bytes.Bytes.new()
+    bomb_tmx.push_str("<map version=\"1.10\" orientation=\"orthogonal\" width=\"128\" height=\"128\" tilewidth=\"16\" tileheight=\"16\">")
+    bomb_tmx.push_str("<tileset firstgid=\"1\" name=\"s\" tilewidth=\"16\" tileheight=\"16\" tilecount=\"4\" columns=\"2\"/>")
+    bomb_tmx.push_str("<layer id=\"1\" name=\"Bomb\" width=\"128\" height=\"128\"><data encoding=\"base64\" compression=\"zlib\">")
+    bomb_tmx.push_str("eNrtwQEBAAAAgJD+r+4ICgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGoADwAB")
+    bomb_tmx.push_str("</data></layer></map>")
+    let tight: ParseLimits = ParseLimits {
+        max_decompressed_bytes: 4096u64,
+        max_xml_depth: 16u64,
+        max_tiles_per_layer: 65_536u64,
+    }
+    let bomb_res: Result<Map, TmxError> = try parse_tmx_with_limits(bomb_tmx.view_of(), tight)
+    match bomb_res {
+        .Err(.DecompressionLimitExceeded { limit }) => assert limit == 4096u64,
+        _ => assert false,
+    }
+}
+
+test "parse_cdata_tile_data_and_real_dynamic_huffman_layers" {
+    // 1. CDATA-wrapped CSV payload
+    let cd: std.bytes.Bytes = std.bytes.Bytes.new()
+    cd.push_str("<map version=\"1.10\" orientation=\"orthogonal\" width=\"2\" height=\"2\" tilewidth=\"16\" tileheight=\"16\">")
+    cd.push_str("<tileset firstgid=\"1\" name=\"s\" tilewidth=\"16\" tileheight=\"16\" tilecount=\"8\" columns=\"4\"/>")
+    cd.push_str("<layer id=\"1\" name=\"CData\" width=\"2\" height=\"2\"><data encoding=\"csv\"><![CDATA[1,0,3,2147483652]]></data></layer></map>")
+    let m1: Map = parse_tmx(cd.view_of())?
+    match m1.layers[0u64].kind {
+        .Tile(.Finite(fl)) => {
+            let .Some(t11) = fl.get_tile(1i32, 1i32) else { assert false; return }
+            assert t11.id == 3u32 && t11.flip_h
+        },
+        _ => assert false,
+    }
+
+    // 2. Real dynamic-Huffman Zlib & Gzip 16x16 layers inside one map
+    let dyn_tmx: std.bytes.Bytes = std.bytes.Bytes.new()
+    dyn_tmx.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    dyn_tmx.push_str("<map version=\"1.10\" orientation=\"orthogonal\" width=\"16\" height=\"16\" tilewidth=\"32\" tileheight=\"32\">\n")
+    dyn_tmx.push_str(" <tileset firstgid=\"1\" name=\"main\" tilewidth=\"32\" tileheight=\"32\" tilecount=\"64\" columns=\"8\">\n")
+    dyn_tmx.push_str("  <image source=\"main.png\" width=\"256\" height=\"256\"/>\n")
+    dyn_tmx.push_str(" </tileset>\n")
+    dyn_tmx.push_str(" <layer id=\"1\" name=\"ZlibLayer\" width=\"16\" height=\"16\"><data encoding=\"base64\" compression=\"zlib\">")
+    dyn_tmx.push_str("eNqF0llSFEEUhtGDigMg4IAMoiSCjeLMKKCQS2EpdyksxaVB0lnRSdHR5mM93KgT3w+zeIlVJOzgOw7xBw8xgxfECjbIA3zDgeF7gGekRSzjPfERX7GPU/IUnmIBb/AO2/hClBsnyHiCedISeR1b2MUv/CYu8BjP8Rpv8aH+x0/yMc4xTczhFWkNm/iEHzjCXzwa+vONP1brjQl+K6QNYkDu/Gcjv8V648av+qP6TZF7/lT99ob+6PzlLWGd3POr/uj50+eh3zH5vN6o/viPv/TPtX/skDq/+/7SX+3/b5x/+a6/TKr4o/bPY/p3/q5/zI/8pX/5XPyp8Xf9o+vf+Ev/PD3yW6uWxp96/rL/3Ow/xvV311/65zOuJvg1/Yv/dusT/Knuv/ij2X9u+7u//+j5y/4vW3/TP47qjWv+sy+Z")
+    dyn_tmx.push_str("</data></layer>\n")
+    dyn_tmx.push_str(" <layer id=\"2\" name=\"GzipLayer\" width=\"16\" height=\"16\"><data encoding=\"base64\" compression=\"gzip\">")
+    dyn_tmx.push_str("H4sIAAAAAAACA4XSWVIUQRSG0YOKAyDggAyiJIKN4swooJBLYSl3KSzFpUHSWdFJ0dHmYz3cqBPfD7N4iVUk7OA7DvEHDzGDF8QKNsgDfMOB4XuAZ6RFLOM98RFfsY9T8hSeYgFv8A7b+EKUGyfIeIJ50hJ5HVvYxS/8Ji7wGM/xGm/xof7HT/IxzjFNzOEVaQ2b+IQfOMJfPBr6840/VuuNCX4rpA1iQO78ZyO/xXrjxq/6o/pNkXv+VP32hv7o/OUtYZ3c86v+6PnT56HfMfm83qj++I+/9M+1f+yQOr/7/tJf7f9vnH/5rr9Mqvij9s9j+nf+rn/Mj/ylf/lc/Knxd/2j69/4S/88PfJbq5bGn3r+sv/c7D/G9XfXX/rnM64m+DX9i/926xP8qe6/+KPZf277u7//6PnL/i9bf9M/juqNa7dnrDIABAAA")
+    dyn_tmx.push_str("</data></layer>\n</map>\n")
+    let m2: Map = parse_tmx(dyn_tmx.view_of())?
+    match m2.layers[0u64].kind {
+        .Tile(.Finite(zfl)) => {
+            match m2.layers[1u64].kind {
+                .Tile(.Finite(gfl)) => {
+                    assert zfl.tiles == gfl.tiles
+                    assert zfl.get_tile(0i32, 0i32) is .None
+                    let .Some(t10) = zfl.get_tile(1i32, 0i32) else { assert false; return }
+                    assert t10.id == 10u32 && !t10.flip_h
+                    let .Some(t11) = zfl.get_tile(11i32, 0i32) else { assert false; return }
+                    assert t11.flip_h
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}

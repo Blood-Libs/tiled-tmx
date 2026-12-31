@@ -1,0 +1,331 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for `CsvGidIter`, `XmlTokenIter`,
+/// and `scan_tmx_summary`, plus `std.Tape` round-trip property tests and zero-trap fuzzing.
+namespace tiled_tmx
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_csv_gid_walk(csv: [u8]) -> u64 fails { TmxError } {
+    let it: CsvGidIter = CsvGidIter.new(csv)
+    let acc: u64 = 0u64
+    let count: u64 = 0u64
+    loop {
+        let .Some(g) = it.next()? else { break }
+        acc = acc * 31u64 + g.to_u64()
+        count += 1u64
+    }
+    acc ^ count
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_xml_token_walk(xml: [u8]) -> u64 fails { TmxError } {
+    let it: XmlTokenIter = XmlTokenIter.new(xml)?
+    let acc: u64 = 0u64
+    loop {
+        let .Some(tok) = it.next()? else { break }
+        acc = acc * 131u64 + tok.local_name.len() + tok.body.len()
+        if tok.kind == .Start || tok.kind == .Empty {
+            let ait: AttrIter = it.attrs(tok)
+            loop {
+                let .Some(a) = ait.next()? else { break }
+                acc = acc * 17u64 + a.local_name.len() + a.value.len()
+            }
+        }
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_scan_summary(xml: [u8]) -> TmxSummary fails { TmxError } {
+    scan_tmx_summary(xml)?
+}
+
+test "budget_zero_alloc_csv_gid_iter" {
+    let csv: [u8] = "0,1,2,3,2147483649,1073741826,536870915,268435460,\n5,6,7,8,9,10,11,12,\n0,0,0,4294967295\n"
+    let score: u64 = zero_alloc_csv_gid_walk(csv)?
+    assert score > 0u64
+}
+
+test "budget_zero_alloc_xml_token_iter" {
+    let xb: std.bytes.Bytes = std.bytes.Bytes.new()
+    xb.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    xb.push_str("<!-- comment --><map version=\"1.10\" orientation=\"orthogonal\" width=\"4\" height=\"2\" tilewidth=\"16\" tileheight=\"16\">\n")
+    xb.push_str(" <tileset firstgid=\"1\" name=\"ts\" tilewidth=\"16\" tileheight=\"16\" tilecount=\"16\" columns=\"4\"><image source=\"a.png\" width=\"64\" height=\"64\"/></tileset>\n")
+    xb.push_str(" <layer id=\"1\" name=\"L\" width=\"4\" height=\"2\"><data encoding=\"csv\">1,2,0,4,5,0,7,8</data></layer>\n")
+    xb.push_str(" <objectgroup id=\"2\" name=\"O\"><object id=\"1\" x=\"10\" y=\"20\"><point/></object></objectgroup>\n")
+    xb.push_str("</map>\n")
+    let score: u64 = zero_alloc_xml_token_walk(xb.view_of())?
+    assert score > 0u64
+}
+
+test "budget_zero_alloc_scan_tmx_summary_finite_and_infinite" {
+    let fb: std.bytes.Bytes = std.bytes.Bytes.new()
+    fb.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    fb.push_str("<map version=\"1.10\" orientation=\"orthogonal\" renderorder=\"right-down\" width=\"4\" height=\"2\" tilewidth=\"32\" tileheight=\"32\" backgroundcolor=\"#ff102030\">\n")
+    fb.push_str(" <properties><property name=\"a\" value=\"1\"/><property name=\"b\" type=\"int\" value=\"2\"/></properties>\n")
+    fb.push_str(" <tileset firstgid=\"1\" name=\"t\" tilewidth=\"32\" tileheight=\"32\" tilecount=\"8\" columns=\"4\"><image source=\"t.png\" width=\"128\" height=\"64\"/></tileset>\n")
+    fb.push_str(" <tileset firstgid=\"9\" source=\"ext.tsx\"/>\n")
+    fb.push_str(" <layer id=\"1\" name=\"L\" width=\"4\" height=\"2\"><data encoding=\"csv\">1,0,2147483650,3,0,0,9,10</data></layer>\n")
+    fb.push_str(" <objectgroup id=\"2\" name=\"O\"><object id=\"1\" x=\"0\" y=\"0\" width=\"16\" height=\"16\"/><object id=\"2\" x=\"8\" y=\"8\"><point/></object></objectgroup>\n")
+    fb.push_str(" <imagelayer id=\"3\" name=\"BG\"><image source=\"bg.png\" width=\"64\" height=\"64\"/></imagelayer>\n")
+    fb.push_str(" <group id=\"4\" name=\"G\"><layer id=\"5\" name=\"Sub\" width=\"2\" height=\"1\"><data encoding=\"csv\">1,0</data></layer></group>\n")
+    fb.push_str("</map>\n")
+    let s1: TmxSummary = zero_alloc_scan_summary(fb.view_of())?
+    assert s1.orientation == .Orthogonal
+    assert s1.width == 4u32 && s1.height == 2u32
+    assert s1.has_backgroundcolor && s1.backgroundcolor == Color.argb(0xFFu8, 0x10u8, 0x20u8, 0x30u8)
+    assert s1.tileset_count == 2u32 && s1.external_tileset_count == 1u32
+    assert s1.tile_layer_count == 2u32
+    assert s1.object_group_count == 1u32
+    assert s1.image_layer_count == 1u32
+    assert s1.group_layer_count == 1u32
+    assert s1.object_count == 2u32
+    assert s1.property_count == 2u32
+    assert s1.csv_nonempty_tile_count == 6u64
+
+    let ib: std.bytes.Bytes = std.bytes.Bytes.new()
+    ib.push_str("<map version=\"1.10\" orientation=\"isometric\" width=\"16\" height=\"16\" tilewidth=\"64\" tileheight=\"32\" infinite=\"1\">")
+    ib.push_str("<tileset firstgid=\"1\" name=\"t\" tilewidth=\"64\" tileheight=\"32\" tilecount=\"4\" columns=\"2\"/>")
+    ib.push_str("<layer id=\"1\" name=\"Inf\" width=\"16\" height=\"16\"><data encoding=\"csv\">")
+    ib.push_str("<chunk x=\"-2\" y=\"0\" width=\"2\" height=\"1\">1,0</chunk>")
+    ib.push_str("<chunk x=\"0\" y=\"0\" width=\"2\" height=\"1\">2,3</chunk>")
+    ib.push_str("</data></layer></map>")
+    let s2: TmxSummary = zero_alloc_scan_summary(ib.view_of())?
+    assert s2.infinite && s2.orientation == .Isometric
+    assert s2.chunk_count == 2u32
+    assert s2.csv_nonempty_tile_count == 3u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. std.Tape Property & Zero-Trap Fuzz Tests
+// ---------------------------------------------------------------------------
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+test "prop_csv_gid_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..12u64 {
+        let count: u64 = 1u64 + t.pick(24u64)
+        let expected: Vec<u32> = Vec.with_capacity<u32>(count)
+        let csv: std.bytes.Bytes = std.bytes.Bytes.new()
+        let i: u64 = 0u64
+        while i < count {
+            let base: u32 = t.pick(200u64).to_u32()
+            let flags: u32 = (t.pick(16u64).to_u32()) << 28u32
+            let raw: u32 = if base == 0u32 { 0u32 } else { base | flags }
+            expected.push(raw)
+            if i > 0u64 {
+                csv.push_byte(44u8)
+                if t.pick(3u64) == 0u64 {
+                    csv.push_byte(10u8)
+                }
+            }
+            push_u64_ascii(mut csv, raw.to_u64())
+            i += 1u64
+        }
+        let it: CsvGidIter = CsvGidIter.new(csv.view_of())
+        let idx: u64 = 0u64
+        loop {
+            let .Some(v) = it.next()? else { break }
+            assert idx < expected.len()
+            assert v == expected[idx]
+            idx += 1u64
+        }
+        assert idx == expected.len()
+    }
+}
+
+test "prop_base64_and_zlib_gzip_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..12u64 {
+        let raw: Vec<u8> = draw_bytes(mut t, 180u64)
+        // Base64 round-trip
+        let b64: Vec<u8> = encode_base64(raw.view_of())
+        let b64_dec: Vec<u8> = decode_base64(b64.view_of())?
+        assert b64_dec == raw
+
+        // Zlib round-trip
+        let z: Vec<u8> = encode_zlib(raw.view_of())
+        let z_dec: Vec<u8> = decode_zlib(z.view_of())?
+        assert z_dec == raw
+
+        // Gzip round-trip
+        let g: Vec<u8> = encode_gzip(raw.view_of())
+        let g_dec: Vec<u8> = decode_gzip(g.view_of())?
+        assert g_dec == raw
+    }
+}
+
+test "prop_tmx_writer_roundtrip_csv_base64_zlib" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..8u64 {
+        let w: u32 = (2u64 + t.pick(7u64)).to_u32()
+        let h: u32 = (2u64 + t.pick(7u64)).to_u32()
+        let total: u64 = w.to_u64() * h.to_u64()
+        let tiles: Vec<Option<LayerTile>> = Vec.with_capacity<Option<LayerTile>>(total)
+        let nonempty: u64 = 0u64
+        let i: u64 = 0u64
+        while i < total {
+            let pick: u64 = t.pick(12u64)
+            if pick == 0u64 {
+                tiles.push(.None)
+            } else {
+                nonempty += 1u64
+                tiles.push(.Some(LayerTile {
+                    tileset_index: 0u32,
+                    id: (pick - 1u64).to_u32(),
+                    flip_h: t.pick(4u64) == 0u64,
+                    flip_v: t.pick(4u64) == 0u64,
+                    flip_d: t.pick(4u64) == 0u64,
+                    rotated_hex_120: false,
+                }))
+            }
+            i += 1u64
+        }
+
+        let ts: Tileset = Tileset {
+            firstgid: 1u32,
+            source: .None,
+            version: "",
+            tiledversion: "",
+            name: "auto",
+            user_type: "",
+            tilewidth: 16u32,
+            tileheight: 16u32,
+            spacing: 0u32,
+            margin: 0u32,
+            tilecount: 16u32,
+            columns: 4u32,
+            offset_x: 0i32,
+            offset_y: 0i32,
+            tile_render_size: .Tile,
+            fill_mode: .Stretch,
+            object_alignment: .Unspecified,
+            transformations: Transformations.default(),
+            image: .Some(Image { source: "a.png", width: 64i32, height: 64i32, transparent_color: .None }),
+            tiles: [],
+            properties: [],
+        }
+
+        let layer: Layer = Layer {
+            id: 1u32,
+            name: "Main",
+            user_type: "",
+            visible: true,
+            locked: false,
+            offset_x: 0.0f32,
+            offset_y: 0.0f32,
+            parallax_x: 1.0f32,
+            parallax_y: 1.0f32,
+            opacity: 1.0f32,
+            blend_mode: "normal",
+            tint_color: .None,
+            properties: [Property { name: "idx", value: .Int(w.to_i32()) }],
+            kind: .Tile(.Finite(FiniteTileLayer {
+                width: w,
+                height: h,
+                encoding: .Csv,
+                compression: .None,
+                tiles,
+            })),
+        }
+
+        let map: Map = Map {
+            version: "1.10",
+            tiledversion: "1.11.0",
+            orientation: .Orthogonal,
+            renderorder: .RightDown,
+            width: w,
+            height: h,
+            tilewidth: 16u32,
+            tileheight: 16u32,
+            hexsidelength: .None,
+            staggeraxis: .Y,
+            staggerindex: .Odd,
+            skew_x: 0i32,
+            skew_y: 0i32,
+            parallax_origin_x: 0.0f32,
+            parallax_origin_y: 0.0f32,
+            infinite: false,
+            backgroundcolor: .Some(Color.rgb(0x20u8, 0x30u8, 0x40u8)),
+            user_type: "",
+            nextlayerid: .Some(2u32),
+            nextobjectid: .Some(1u32),
+            tilesets: [ts],
+            layers: [layer],
+            properties: [],
+        }
+
+        let csv_bytes: Vec<u8> = TmxWriter.csv().write_map(map)?
+        let parsed_csv: Map = parse_tmx(csv_bytes.view_of())?
+        assert parsed_csv == map
+
+        let sum: TmxSummary = zero_alloc_scan_summary(csv_bytes.view_of())?
+        assert sum.width == w && sum.height == h && sum.csv_nonempty_tile_count == nonempty
+
+        let zlib_bytes: Vec<u8> = TmxWriter.base64_zlib().write_map(map)?
+        let parsed_zlib: Map = parse_tmx(zlib_bytes.view_of())?
+        match parsed_zlib.layers[0u64].kind {
+            .Tile(.Finite(fl)) => {
+                assert fl.width == w && fl.height == h && fl.tiles.len() == total
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "prop_fuzz_parsers_and_decompressors_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let limits: ParseLimits = ParseLimits {
+        max_decompressed_bytes: 8192u64,
+        max_xml_depth: 16u64,
+        max_tiles_per_layer: 2048u64,
+    }
+    let sb: std.bytes.Bytes = std.bytes.Bytes.new()
+    sb.push_str("<map version=\"1.10\" orientation=\"orthogonal\" width=\"2\" height=\"2\" tilewidth=\"16\" tileheight=\"16\">")
+    sb.push_str("<tileset firstgid=\"1\" name=\"s\" tilewidth=\"16\" tileheight=\"16\" tilecount=\"4\" columns=\"2\"/>")
+    sb.push_str("<layer id=\"1\" name=\"L\" width=\"2\" height=\"2\"><data encoding=\"csv\">1,2,0,3</data></layer></map>")
+    let valid_seed: [u8] = sb.view_of()
+    assert parse_tmx_with_limits(valid_seed, limits)?.width == 2u32
+
+    let runs: u64 = 0u64
+    for _ in 0u64..20u64 {
+        let raw: Vec<u8> = draw_bytes(mut t, 96u64)
+        let _ = try parse_tmx_with_limits(raw.view_of(), limits)
+        let _ = try parse_tsx_with_limits(raw.view_of(), limits)
+        let _ = try scan_tmx_summary(raw.view_of())
+        let _ = try decode_base64(raw.view_of())
+        let _ = try decode_zlib_bounded(raw.view_of(), 4096u64)
+        let _ = try decode_gzip_bounded(raw.view_of(), 4096u64)
+
+        // Mutate or truncate a valid TMX buffer and verify 0 traps
+        let cut: u64 = t.pick(valid_seed.len() + 1u64)
+        let mutated: Vec<u8> = Vec.with_capacity<u8>(cut)
+        let i: u64 = 0u64
+        while i < cut {
+            mutated.push(valid_seed[i])
+            i += 1u64
+        }
+        if !mutated.is_empty() {
+            let pos: u64 = t.pick(mutated.len())
+            mutated[pos] = t.pick(256u64).to_u8()
+        }
+        let _ = try parse_tmx_with_limits(mutated.view_of(), limits)
+        let _ = try scan_tmx_summary(mutated.view_of())
+        runs += 1u64
+    }
+    assert runs == 20u64
+}

@@ -1,0 +1,1969 @@
+/// Complete Tiled Map Editor `.tmx` and `.tsx` pull parser plus zero-allocation
+/// streaming `scan_tmx_summary` over `[u8]`.
+namespace tiled_tmx
+
+/// Resource limits controlling decompression size, XML nesting depth, and tile counts.
+@derive(Copy, Eq, Show)
+pub struct ParseLimits {
+    /// Maximum decompressed bytes allowed for any single zlib/gzip/base64 tile layer or chunk.
+    pub max_decompressed_bytes: u64
+    /// Maximum XML element nesting depth (guards recursive `<group>` and `<property type="class">`).
+    pub max_xml_depth: u64
+    /// Maximum number of tiles allowed in a single layer or chunk.
+    pub max_tiles_per_layer: u64
+}
+
+/// Default conservative safety limits (`64 MiB` decompressed, depth `64`, `16,777,216` tiles).
+@inline(always)
+pub fn ParseLimits.default() -> ParseLimits {
+    ParseLimits {
+        max_decompressed_bytes: DEFAULT_MAX_DECOMPRESSED_BYTES,
+        max_xml_depth: DEFAULT_MAX_XML_DEPTH,
+        max_tiles_per_layer: 16_777_216u64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Enum Span Parsers
+// ---------------------------------------------------------------------------
+
+priv fn parse_orientation_span(src: [u8], sp: ByteSpan) -> Orientation fails { TmxError } {
+    if span_eq(src, sp, "orthogonal") {
+        .Orthogonal
+    } else if span_eq(src, sp, "isometric") {
+        .Isometric
+    } else if span_eq(src, sp, "staggered") {
+        .Staggered
+    } else if span_eq(src, sp, "hexagonal") {
+        .Hexagonal
+    } else if span_eq(src, sp, "oblique") {
+        .Oblique
+    } else {
+        fail .InvalidAttribute { at: sp.start }
+    }
+}
+
+priv fn parse_renderorder_span(src: [u8], sp: ByteSpan) -> RenderOrder fails { TmxError } {
+    if span_eq(src, sp, "right-down") {
+        .RightDown
+    } else if span_eq(src, sp, "right-up") {
+        .RightUp
+    } else if span_eq(src, sp, "left-down") {
+        .LeftDown
+    } else if span_eq(src, sp, "left-up") {
+        .LeftUp
+    } else {
+        fail .InvalidAttribute { at: sp.start }
+    }
+}
+
+priv fn parse_staggeraxis_span(src: [u8], sp: ByteSpan) -> StaggerAxis fails { TmxError } {
+    if span_eq(src, sp, "x") {
+        .X
+    } else if span_eq(src, sp, "y") {
+        .Y
+    } else {
+        fail .InvalidAttribute { at: sp.start }
+    }
+}
+
+priv fn parse_staggerindex_span(src: [u8], sp: ByteSpan) -> StaggerIndex fails { TmxError } {
+    if span_eq(src, sp, "even") {
+        .Even
+    } else if span_eq(src, sp, "odd") {
+        .Odd
+    } else {
+        fail .InvalidAttribute { at: sp.start }
+    }
+}
+
+priv fn parse_draworder_span(src: [u8], sp: ByteSpan) -> DrawOrder fails { TmxError } {
+    if span_eq(src, sp, "topdown") {
+        .TopDown
+    } else if span_eq(src, sp, "index") {
+        .Index
+    } else {
+        fail .InvalidAttribute { at: sp.start }
+    }
+}
+
+priv fn parse_tilerendersize_span(src: [u8], sp: ByteSpan) -> TileRenderSize fails { TmxError } {
+    if span_eq(src, sp, "tile") {
+        .Tile
+    } else if span_eq(src, sp, "grid") {
+        .Grid
+    } else {
+        fail .InvalidAttribute { at: sp.start }
+    }
+}
+
+priv fn parse_fillmode_span(src: [u8], sp: ByteSpan) -> FillMode fails { TmxError } {
+    if span_eq(src, sp, "stretch") {
+        .Stretch
+    } else if span_eq(src, sp, "preserve-aspect-fit") {
+        .PreserveAspectFit
+    } else {
+        fail .InvalidAttribute { at: sp.start }
+    }
+}
+
+priv fn parse_objectalignment_span(src: [u8], sp: ByteSpan) -> ObjectAlignment fails { TmxError } {
+    if span_eq(src, sp, "unspecified") {
+        .Unspecified
+    } else if span_eq(src, sp, "topleft") {
+        .TopLeft
+    } else if span_eq(src, sp, "top") {
+        .Top
+    } else if span_eq(src, sp, "topright") {
+        .TopRight
+    } else if span_eq(src, sp, "left") {
+        .Left
+    } else if span_eq(src, sp, "center") {
+        .Center
+    } else if span_eq(src, sp, "right") {
+        .Right
+    } else if span_eq(src, sp, "bottomleft") {
+        .BottomLeft
+    } else if span_eq(src, sp, "bottom") {
+        .Bottom
+    } else if span_eq(src, sp, "bottomright") {
+        .BottomRight
+    } else {
+        fail .InvalidAttribute { at: sp.start }
+    }
+}
+
+priv fn parse_halign_span(src: [u8], sp: ByteSpan) -> HorizontalAlignment fails { TmxError } {
+    if span_eq(src, sp, "left") {
+        .Left
+    } else if span_eq(src, sp, "center") {
+        .Center
+    } else if span_eq(src, sp, "right") {
+        .Right
+    } else if span_eq(src, sp, "justify") {
+        .Justify
+    } else {
+        fail .InvalidAttribute { at: sp.start }
+    }
+}
+
+priv fn parse_valign_span(src: [u8], sp: ByteSpan) -> VerticalAlignment fails { TmxError } {
+    if span_eq(src, sp, "top") {
+        .Top
+    } else if span_eq(src, sp, "center") {
+        .Center
+    } else if span_eq(src, sp, "bottom") {
+        .Bottom
+    } else {
+        fail .InvalidAttribute { at: sp.start }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public Entry Points
+// ---------------------------------------------------------------------------
+
+/// Parse a Tiled `.tmx` XML map from raw UTF-8 bytes using default safety limits.
+pub fn parse_tmx(src: [u8]) -> Map fails { TmxError } {
+    parse_tmx_with_limits(src, ParseLimits.default())?
+}
+
+/// Parse a Tiled `.tmx` XML map from raw UTF-8 bytes with custom resource limits.
+pub fn parse_tmx_with_limits(src: [u8], limits: ParseLimits) -> Map fails { TmxError } {
+    let it: XmlTokenIter = XmlTokenIter.new(src)?
+    let .Some(root) = next_element_token(mut it)? else {
+        fail .UnexpectedEof { at: 0u64 }
+    }
+    if root.kind == .End || !span_eq(src, root.local_name, "map") {
+        fail .UnexpectedRootTag { at: root.offset }
+    }
+    parse_map_element(src, mut it, root, limits)?
+}
+
+/// Parse a standalone Tiled `.tsx` tileset XML file from raw UTF-8 bytes using default limits.
+pub fn parse_tsx(src: [u8]) -> Tileset fails { TmxError } {
+    parse_tsx_with_limits(src, ParseLimits.default())?
+}
+
+/// Parse a standalone Tiled `.tsx` tileset XML file from raw UTF-8 bytes with custom limits.
+pub fn parse_tsx_with_limits(src: [u8], limits: ParseLimits) -> Tileset fails { TmxError } {
+    let it: XmlTokenIter = XmlTokenIter.new(src)?
+    let .Some(root) = next_element_token(mut it)? else {
+        fail .UnexpectedEof { at: 0u64 }
+    }
+    if root.kind == .End || !span_eq(src, root.local_name, "tileset") {
+        fail .UnexpectedRootTag { at: root.offset }
+    }
+    parse_tileset_element(src, mut it, root, false, 1u64, limits)?
+}
+
+// ---------------------------------------------------------------------------
+// Map Parser
+// ---------------------------------------------------------------------------
+
+priv fn parse_map_element(
+    src: [u8],
+    mut it: XmlTokenIter,
+    root: XmlToken,
+    limits: ParseLimits,
+) -> Map fails { TmxError } {
+    let version: Option<str> = .None
+    let tiledversion: str = ""
+    let orientation: Option<Orientation> = .None
+    let renderorder: RenderOrder = .RightDown
+    let width: Option<u32> = .None
+    let height: Option<u32> = .None
+    let tilewidth: Option<u32> = .None
+    let tileheight: Option<u32> = .None
+    let hexsidelength: Option<i32> = .None
+    let staggeraxis: StaggerAxis = .Y
+    let staggerindex: StaggerIndex = .Odd
+    let skew_x: i32 = 0i32
+    let skew_y: i32 = 0i32
+    let parallax_origin_x: f32 = 0.0f32
+    let parallax_origin_y: f32 = 0.0f32
+    let infinite: bool = false
+    let backgroundcolor: Option<Color> = .None
+    let user_type: Option<str> = .None
+    let user_class: Option<str> = .None
+    let nextlayerid: Option<u32> = .None
+    let nextobjectid: Option<u32> = .None
+
+    let ait: AttrIter = AttrIter.new(src, root.body)
+    loop {
+        let .Some(a) = ait.next()? else { break }
+        if span_eq(src, a.local_name, "version") {
+            version = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "tiledversion") {
+            tiledversion = decode_xml_span_to_str(src, a.value)?
+        } else if span_eq(src, a.local_name, "orientation") {
+            orientation = .Some(parse_orientation_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "renderorder") {
+            renderorder = parse_renderorder_span(src, a.value)?
+        } else if span_eq(src, a.local_name, "width") {
+            width = .Some(parse_u32_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "height") {
+            height = .Some(parse_u32_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "tilewidth") {
+            tilewidth = .Some(parse_u32_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "tileheight") {
+            tileheight = .Some(parse_u32_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "hexsidelength") {
+            hexsidelength = .Some(parse_i32_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "staggeraxis") {
+            staggeraxis = parse_staggeraxis_span(src, a.value)?
+        } else if span_eq(src, a.local_name, "staggerindex") {
+            staggerindex = parse_staggerindex_span(src, a.value)?
+        } else if span_eq(src, a.local_name, "skewx") {
+            skew_x = parse_i32_span(src, a.value)?
+        } else if span_eq(src, a.local_name, "skewy") {
+            skew_y = parse_i32_span(src, a.value)?
+        } else if span_eq(src, a.local_name, "parallaxoriginx") {
+            parallax_origin_x = parse_f32_span(src, a.value)?
+        } else if span_eq(src, a.local_name, "parallaxoriginy") {
+            parallax_origin_y = parse_f32_span(src, a.value)?
+        } else if span_eq(src, a.local_name, "infinite") {
+            infinite = span_eq(src, a.value, "1")
+        } else if span_eq(src, a.local_name, "backgroundcolor") {
+            backgroundcolor = .Some(parse_color_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "type") {
+            user_type = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "class") {
+            user_class = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "nextlayerid") {
+            nextlayerid = .Some(parse_u32_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "nextobjectid") {
+            nextobjectid = .Some(parse_u32_span(src, a.value)?)
+        }
+    }
+
+    let .Some(ver_val) = version else { fail .MissingAttribute { at: root.offset } }
+    let .Some(ori_val) = orientation else { fail .MissingAttribute { at: root.offset } }
+    let .Some(w_val) = width else { fail .MissingAttribute { at: root.offset } }
+    let .Some(h_val) = height else { fail .MissingAttribute { at: root.offset } }
+    let .Some(tw_val) = tilewidth else { fail .MissingAttribute { at: root.offset } }
+    let .Some(th_val) = tileheight else { fail .MissingAttribute { at: root.offset } }
+
+    let resolved_type: str = match user_type {
+        .Some(t) => t,
+        .None => user_class ?? "",
+    }
+
+    let tilesets: Vec<Tileset> = []
+    let first_gids: Vec<u32> = []
+    let layers: Vec<Layer> = []
+    let properties: Vec<Property> = []
+
+    if root.kind == .Start {
+        loop {
+            let .Some(tok) = next_element_token(mut it)? else {
+                fail .UnexpectedEof { at: root.offset }
+            }
+            if tok.kind == .End {
+                if !spans_eq(src, tok.full_name, root.full_name) {
+                    fail .MismatchedClosingTag { at: tok.offset }
+                }
+                break
+            }
+            if span_eq(src, tok.local_name, "tileset") {
+                let ts: Tileset = parse_tileset_element(src, mut it, tok, true, 2u64, limits)?
+                first_gids.push(ts.firstgid)
+                tilesets.push(ts)
+            } else if span_eq(src, tok.local_name, "layer") {
+                layers.push(parse_layer_element(src, mut it, tok, 0u8, infinite, first_gids.view_of(), 2u64, limits)?)
+            } else if span_eq(src, tok.local_name, "objectgroup") {
+                layers.push(parse_layer_element(src, mut it, tok, 1u8, infinite, first_gids.view_of(), 2u64, limits)?)
+            } else if span_eq(src, tok.local_name, "imagelayer") {
+                layers.push(parse_layer_element(src, mut it, tok, 2u8, infinite, first_gids.view_of(), 2u64, limits)?)
+            } else if span_eq(src, tok.local_name, "group") {
+                layers.push(parse_layer_element(src, mut it, tok, 3u8, infinite, first_gids.view_of(), 2u64, limits)?)
+            } else if span_eq(src, tok.local_name, "properties") {
+                properties = parse_properties_element(src, mut it, tok, 2u64, limits)?
+            } else {
+                skip_element_body(src, mut it, tok, 2u64, limits.max_xml_depth)?
+            }
+        }
+    }
+
+    Map {
+        version: ver_val,
+        tiledversion,
+        orientation: ori_val,
+        renderorder,
+        width: w_val,
+        height: h_val,
+        tilewidth: tw_val,
+        tileheight: th_val,
+        hexsidelength,
+        staggeraxis,
+        staggerindex,
+        skew_x,
+        skew_y,
+        parallax_origin_x,
+        parallax_origin_y,
+        infinite,
+        backgroundcolor,
+        user_type: resolved_type,
+        nextlayerid,
+        nextobjectid,
+        tilesets,
+        layers,
+        properties,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Properties Parser
+// ---------------------------------------------------------------------------
+
+priv fn parse_properties_element(
+    src: [u8],
+    mut it: XmlTokenIter,
+    open_tok: XmlToken,
+    depth: u64,
+    limits: ParseLimits,
+) -> Vec<Property> fails { TmxError } {
+    if depth >= limits.max_xml_depth {
+        fail .NestingLimitExceeded { at: open_tok.offset }
+    }
+    let props: Vec<Property> = []
+    if open_tok.kind == .Empty {
+        return props
+    }
+    loop {
+        let .Some(tok) = next_element_token(mut it)? else {
+            fail .UnexpectedEof { at: open_tok.offset }
+        }
+        if tok.kind == .End {
+            if !spans_eq(src, tok.full_name, open_tok.full_name) {
+                fail .MismatchedClosingTag { at: tok.offset }
+            }
+            break
+        }
+        if span_eq(src, tok.local_name, "property") {
+            props.push(parse_property_element(src, mut it, tok, depth + 1u64, limits)?)
+        } else {
+            skip_element_body(src, mut it, tok, depth + 1u64, limits.max_xml_depth)?
+        }
+    }
+    props
+}
+
+priv fn parse_property_element(
+    src: [u8],
+    mut it: XmlTokenIter,
+    open_tok: XmlToken,
+    depth: u64,
+    limits: ParseLimits,
+) -> Property fails { TmxError } {
+    let name: Option<str> = .None
+    let type_span: Option<ByteSpan> = .None
+    let value_span: Option<ByteSpan> = .None
+    let prop_type_span: Option<ByteSpan> = .None
+
+    let ait: AttrIter = AttrIter.new(src, open_tok.body)
+    loop {
+        let .Some(a) = ait.next()? else { break }
+        if span_eq(src, a.local_name, "name") {
+            name = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "type") {
+            type_span = .Some(a.value)
+        } else if span_eq(src, a.local_name, "value") {
+            value_span = .Some(a.value)
+        } else if span_eq(src, a.local_name, "propertytype") {
+            prop_type_span = .Some(a.value)
+        }
+    }
+
+    let .Some(prop_name) = name else { fail .MissingAttribute { at: open_tok.offset } }
+    let val: PropertyValue = parse_property_value(src, mut it, open_tok, type_span, value_span, prop_type_span, depth, limits)?
+    Property { name: prop_name, value: val }
+}
+
+priv fn parse_property_value(
+    src: [u8],
+    mut it: XmlTokenIter,
+    open_tok: XmlToken,
+    type_span: Option<ByteSpan>,
+    value_span: Option<ByteSpan>,
+    prop_type_span: Option<ByteSpan>,
+    depth: u64,
+    limits: ParseLimits,
+) -> PropertyValue fails { TmxError } {
+    if depth >= limits.max_xml_depth {
+        fail .NestingLimitExceeded { at: open_tok.offset }
+    }
+    let is_class: bool = match type_span {
+        .Some(ts) => span_eq(src, ts, "class"),
+        .None => false,
+    }
+    if is_class {
+        let nested: Vec<Property> = []
+        if open_tok.kind == .Start {
+            loop {
+                let .Some(tok) = next_element_token(mut it)? else {
+                    fail .UnexpectedEof { at: open_tok.offset }
+                }
+                if tok.kind == .End {
+                    if !spans_eq(src, tok.full_name, open_tok.full_name) {
+                        fail .MismatchedClosingTag { at: tok.offset }
+                    }
+                    break
+                }
+                if span_eq(src, tok.local_name, "properties") {
+                    nested = parse_properties_element(src, mut it, tok, depth + 1u64, limits)?
+                } else {
+                    skip_element_body(src, mut it, tok, depth + 1u64, limits.max_xml_depth)?
+                }
+            }
+        }
+        let pt_str: str = match prop_type_span {
+            .Some(sp) => decode_xml_span_to_str(src, sp)?,
+            .None => "",
+        }
+        return .Class {
+            property_type: pt_str,
+            properties: nested,
+        }
+    }
+
+    let is_list: bool = match type_span {
+        .Some(ts) => span_eq(src, ts, "list"),
+        .None => false,
+    }
+    if is_list {
+        let items: Vec<PropertyValue> = []
+        if open_tok.kind == .Start {
+            loop {
+                let .Some(tok) = next_element_token(mut it)? else {
+                    fail .UnexpectedEof { at: open_tok.offset }
+                }
+                if tok.kind == .End {
+                    if !spans_eq(src, tok.full_name, open_tok.full_name) {
+                        fail .MismatchedClosingTag { at: tok.offset }
+                    }
+                    break
+                }
+                if span_eq(src, tok.local_name, "item") {
+                    let item_type: Option<ByteSpan> = .None
+                    let item_val: Option<ByteSpan> = .None
+                    let item_pt: Option<ByteSpan> = .None
+                    let ait: AttrIter = AttrIter.new(src, tok.body)
+                    loop {
+                        let .Some(a) = ait.next()? else { break }
+                        if span_eq(src, a.local_name, "type") {
+                            item_type = .Some(a.value)
+                        } else if span_eq(src, a.local_name, "value") {
+                            item_val = .Some(a.value)
+                        } else if span_eq(src, a.local_name, "propertytype") {
+                            item_pt = .Some(a.value)
+                        }
+                    }
+                    items.push(parse_property_value(src, mut it, tok, item_type, item_val, item_pt, depth + 1u64, limits)?)
+                } else {
+                    skip_element_body(src, mut it, tok, depth + 1u64, limits.max_xml_depth)?
+                }
+            }
+        }
+        return .List(items)
+    }
+
+    // Scalar property types: 0=string, 1=int, 2=float, 3=bool, 4=color, 5=file, 6=object.
+    let kind_code: u8 = match type_span {
+        .None => 0u8,
+        .Some(ts) => {
+            if span_eq(src, ts, "string") {
+                0u8
+            } else if span_eq(src, ts, "int") {
+                1u8
+            } else if span_eq(src, ts, "float") {
+                2u8
+            } else if span_eq(src, ts, "bool") {
+                3u8
+            } else if span_eq(src, ts, "color") {
+                4u8
+            } else if span_eq(src, ts, "file") {
+                5u8
+            } else if span_eq(src, ts, "object") {
+                6u8
+            } else {
+                fail .InvalidPropertyType { at: ts.start }
+            }
+        },
+    }
+
+    match value_span {
+        .Some(vsp) => {
+            skip_element_body(src, mut it, open_tok, depth + 1u64, limits.max_xml_depth)?
+            if kind_code == 0u8 {
+                return .String(decode_xml_span_to_str(src, vsp)?)
+            }
+            if kind_code == 5u8 {
+                return .File(decode_xml_span_to_str(src, vsp)?)
+            }
+            let amp: u64 = std.bytes.find_byte(src, vsp.start, vsp.end, 38u8)
+            if amp >= vsp.end {
+                return parse_typed_scalar_span(src, vsp, kind_code)?
+            }
+            let owned: str = decode_xml_span_to_str(src, vsp)?
+            let ob: [u8] = owned
+            parse_typed_scalar_span(ob, ByteSpan { start: 0u64, end: ob.len() }, kind_code)?
+        },
+        .None => {
+            let text_val: str = read_element_text_owned(src, mut it, open_tok, depth + 1u64, limits.max_xml_depth)?
+            if kind_code == 0u8 {
+                return .String(text_val)
+            }
+            if kind_code == 5u8 {
+                return .File(text_val)
+            }
+            let tb: [u8] = text_val
+            parse_typed_scalar_span(tb, ByteSpan { start: 0u64, end: tb.len() }, kind_code)?
+        },
+    }
+}
+
+priv fn parse_typed_scalar_span(src: [u8], sp: ByteSpan, kind_code: u8) -> PropertyValue fails { TmxError } {
+    if kind_code == 1u8 {
+        let v: i32 = try {
+            parse_i32_span(src, sp)?
+        } catch {
+            TmxError.InvalidNumber { at } => fail .InvalidPropertyValue { at },
+            _ => fail .InvalidPropertyValue { at: sp.start },
+        }
+        return .Int(v)
+    }
+    if kind_code == 2u8 {
+        let v: f32 = try {
+            parse_f32_span(src, sp)?
+        } catch {
+            TmxError.InvalidNumber { at } => fail .InvalidPropertyValue { at },
+            _ => fail .InvalidPropertyValue { at: sp.start },
+        }
+        return .Float(v)
+    }
+    if kind_code == 3u8 {
+        if span_eq(src, sp, "true") {
+            return .Bool(true)
+        }
+        if span_eq(src, sp, "false") {
+            return .Bool(false)
+        }
+        fail .InvalidPropertyValue { at: sp.start }
+    }
+    if kind_code == 4u8 {
+        if sp.len() <= 1u64 {
+            fail .InvalidPropertyValue { at: sp.start }
+        }
+        let c: Color = try {
+            parse_color_span(src, sp)?
+        } catch {
+            TmxError.InvalidColor { at } => fail .InvalidPropertyValue { at },
+            _ => fail .InvalidPropertyValue { at: sp.start },
+        }
+        return .Color(c)
+    }
+    if kind_code == 6u8 {
+        let v: u32 = try {
+            parse_u32_span(src, sp)?
+        } catch {
+            TmxError.InvalidNumber { at } => fail .InvalidPropertyValue { at },
+            _ => fail .InvalidPropertyValue { at: sp.start },
+        }
+        return .Object(v)
+    }
+    fail .InvalidPropertyType { at: sp.start }
+}
+
+// ---------------------------------------------------------------------------
+// Image & Tileset Parser
+// ---------------------------------------------------------------------------
+
+priv fn parse_image_element(
+    src: [u8],
+    mut it: XmlTokenIter,
+    open_tok: XmlToken,
+    depth: u64,
+    limits: ParseLimits,
+) -> Image fails { TmxError } {
+    let source: Option<str> = .None
+    let width: i32 = 0i32
+    let height: i32 = 0i32
+    let trans: Option<Color> = .None
+
+    let ait: AttrIter = AttrIter.new(src, open_tok.body)
+    loop {
+        let .Some(a) = ait.next()? else { break }
+        if span_eq(src, a.local_name, "source") {
+            source = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "width") {
+            width = parse_i32_span(src, a.value)?
+        } else if span_eq(src, a.local_name, "height") {
+            height = parse_i32_span(src, a.value)?
+        } else if span_eq(src, a.local_name, "trans") {
+            trans = .Some(parse_color_span(src, a.value)?)
+        }
+    }
+    skip_element_body(src, mut it, open_tok, depth + 1u64, limits.max_xml_depth)?
+    let .Some(src_str) = source else { fail .MissingAttribute { at: open_tok.offset } }
+    Image {
+        source: src_str,
+        width,
+        height,
+        transparent_color: trans,
+    }
+}
+
+priv fn tiles_along_axis(pixels: i32, tile: u32, margin: u32, spacing: u32) -> u32 {
+    let avail: i64 = pixels.to_i64() - margin.to_i64() + spacing.to_i64()
+    if avail <= 0i64 {
+        return 0u32
+    }
+    let denom: i64 = tile.to_i64() + spacing.to_i64()
+    if denom <= 0i64 {
+        return 0u32
+    }
+    (avail / denom).to_u32()
+}
+
+priv fn parse_tileset_element(
+    src: [u8],
+    mut it: XmlTokenIter,
+    open_tok: XmlToken,
+    in_map: bool,
+    depth: u64,
+    limits: ParseLimits,
+) -> Tileset fails { TmxError } {
+    let firstgid: Option<u32> = .None
+    let source: Option<str> = .None
+    let version: str = ""
+    let tiledversion: str = ""
+    let name: str = ""
+    let user_type: Option<str> = .None
+    let user_class: Option<str> = .None
+    let tilewidth: Option<u32> = .None
+    let tileheight: Option<u32> = .None
+    let spacing: u32 = 0u32
+    let margin: u32 = 0u32
+    let tilecount_attr: Option<u32> = .None
+    let columns_attr: Option<u32> = .None
+    let tile_render_size: TileRenderSize = .Tile
+    let fill_mode: FillMode = .Stretch
+    let object_alignment: ObjectAlignment = .Unspecified
+
+    let ait: AttrIter = AttrIter.new(src, open_tok.body)
+    loop {
+        let .Some(a) = ait.next()? else { break }
+        if span_eq(src, a.local_name, "firstgid") {
+            firstgid = .Some(parse_u32_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "source") {
+            source = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "version") {
+            version = decode_xml_span_to_str(src, a.value)?
+        } else if span_eq(src, a.local_name, "tiledversion") {
+            tiledversion = decode_xml_span_to_str(src, a.value)?
+        } else if span_eq(src, a.local_name, "name") {
+            name = decode_xml_span_to_str(src, a.value)?
+        } else if span_eq(src, a.local_name, "type") {
+            user_type = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "class") {
+            user_class = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "tilewidth") {
+            tilewidth = .Some(parse_u32_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "tileheight") {
+            tileheight = .Some(parse_u32_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "spacing") {
+            spacing = parse_u32_span(src, a.value)?
+        } else if span_eq(src, a.local_name, "margin") {
+            margin = parse_u32_span(src, a.value)?
+        } else if span_eq(src, a.local_name, "tilecount") {
+            tilecount_attr = .Some(parse_u32_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "columns") {
+            columns_attr = .Some(parse_u32_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "tilerendersize") {
+            tile_render_size = parse_tilerendersize_span(src, a.value)?
+        } else if span_eq(src, a.local_name, "fillmode") {
+            fill_mode = parse_fillmode_span(src, a.value)?
+        } else if span_eq(src, a.local_name, "objectalignment") {
+            object_alignment = parse_objectalignment_span(src, a.value)?
+        }
+    }
+
+    let fg_val: u32 = if in_map {
+        let .Some(fg) = firstgid else { fail .MissingAttribute { at: open_tok.offset } }
+        fg
+    } else {
+        firstgid ?? 0u32
+    }
+
+    if in_map && source is .Some(ext_src) {
+        skip_element_body(src, mut it, open_tok, depth + 1u64, limits.max_xml_depth)?
+        return Tileset {
+            firstgid: fg_val,
+            source: .Some(ext_src),
+            version,
+            tiledversion,
+            name,
+            user_type: user_type ?? (user_class ?? ""),
+            tilewidth: tilewidth ?? 0u32,
+            tileheight: tileheight ?? 0u32,
+            spacing,
+            margin,
+            tilecount: tilecount_attr ?? 0u32,
+            columns: columns_attr ?? 0u32,
+            offset_x: 0i32,
+            offset_y: 0i32,
+            tile_render_size,
+            fill_mode,
+            object_alignment,
+            transformations: Transformations.default(),
+            image: .None,
+            tiles: [],
+            properties: [],
+        }
+    }
+
+    let .Some(tw_val) = tilewidth else { fail .MissingAttribute { at: open_tok.offset } }
+    let .Some(th_val) = tileheight else { fail .MissingAttribute { at: open_tok.offset } }
+
+    let image: Option<Image> = .None
+    let offset_x: i32 = 0i32
+    let offset_y: i32 = 0i32
+    let transformations: Transformations = Transformations.default()
+    let tiles: Vec<TileDefinition> = []
+    let properties: Vec<Property> = []
+
+    if open_tok.kind == .Start {
+        loop {
+            let .Some(tok) = next_element_token(mut it)? else {
+                fail .UnexpectedEof { at: open_tok.offset }
+            }
+            if tok.kind == .End {
+                if !spans_eq(src, tok.full_name, open_tok.full_name) {
+                    fail .MismatchedClosingTag { at: tok.offset }
+                }
+                break
+            }
+            if span_eq(src, tok.local_name, "image") {
+                image = .Some(parse_image_element(src, mut it, tok, depth + 1u64, limits)?)
+            } else if span_eq(src, tok.local_name, "tileoffset") {
+                let (ox, oy) = parse_tileoffset_element(src, mut it, tok, depth + 1u64, limits)?
+                offset_x = ox
+                offset_y = oy
+            } else if span_eq(src, tok.local_name, "transformations") {
+                transformations = parse_transformations_element(src, mut it, tok, depth + 1u64, limits)?
+            } else if span_eq(src, tok.local_name, "tile") {
+                tiles.push(parse_tile_def_element(src, mut it, tok, depth + 1u64, limits)?)
+            } else if span_eq(src, tok.local_name, "properties") {
+                properties = parse_properties_element(src, mut it, tok, depth + 1u64, limits)?
+            } else {
+                skip_element_body(src, mut it, tok, depth + 1u64, limits.max_xml_depth)?
+            }
+        }
+    }
+
+    let final_columns: u32 = columns_attr ?? 0u32
+    let final_tilecount: u32 = tilecount_attr ?? 0u32
+    match image {
+        .Some(img) => {
+            if tw_val == 0u32 || th_val == 0u32 {
+                fail .InvalidTileset { at: open_tok.offset }
+            }
+            let img_cols: u32 = tiles_along_axis(img.width, tw_val, margin, spacing)
+            let img_rows: u32 = tiles_along_axis(img.height, th_val, margin, spacing)
+            if columns_attr is .None {
+                final_columns = img_cols
+            }
+            if tilecount_attr is .None {
+                let tc64: u64 = checked_mul_u64(img_cols.to_u64(), img_rows.to_u64())?
+                if tc64 > 4_294_967_295u64 {
+                    fail .IntegerOverflow
+                }
+                final_tilecount = tc64.to_u32()
+            }
+        },
+        .None => {
+            if tilecount_attr is .None {
+                if tiles.len() > 4_294_967_295u64 {
+                    fail .IntegerOverflow
+                }
+                final_tilecount = tiles.len().to_u32()
+            }
+        },
+    }
+
+    let resolved_type: str = match user_type {
+        .Some(t) => t,
+        .None => user_class ?? "",
+    }
+
+    Tileset {
+        firstgid: fg_val,
+        source: .None,
+        version,
+        tiledversion,
+        name,
+        user_type: resolved_type,
+        tilewidth: tw_val,
+        tileheight: th_val,
+        spacing,
+        margin,
+        tilecount: final_tilecount,
+        columns: final_columns,
+        offset_x,
+        offset_y,
+        tile_render_size,
+        fill_mode,
+        object_alignment,
+        transformations,
+        image,
+        tiles,
+        properties,
+    }
+}
+
+priv fn parse_tileoffset_element(
+    src: [u8],
+    mut it: XmlTokenIter,
+    open_tok: XmlToken,
+    depth: u64,
+    limits: ParseLimits,
+) -> (i32, i32) fails { TmxError } {
+    let x: Option<i32> = .None
+    let y: Option<i32> = .None
+    let ait: AttrIter = AttrIter.new(src, open_tok.body)
+    loop {
+        let .Some(a) = ait.next()? else { break }
+        if span_eq(src, a.local_name, "x") {
+            x = .Some(parse_i32_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "y") {
+            y = .Some(parse_i32_span(src, a.value)?)
+        }
+    }
+    skip_element_body(src, mut it, open_tok, depth + 1u64, limits.max_xml_depth)?
+    let .Some(xv) = x else { fail .MissingAttribute { at: open_tok.offset } }
+    let .Some(yv) = y else { fail .MissingAttribute { at: open_tok.offset } }
+    (xv, yv)
+}
+
+priv fn parse_transformations_element(
+    src: [u8],
+    mut it: XmlTokenIter,
+    open_tok: XmlToken,
+    depth: u64,
+    limits: ParseLimits,
+) -> Transformations fails { TmxError } {
+    let t: Transformations = Transformations.default()
+    let ait: AttrIter = AttrIter.new(src, open_tok.body)
+    loop {
+        let .Some(a) = ait.next()? else { break }
+        if span_eq(src, a.local_name, "hflip") {
+            t.hflip = span_eq(src, a.value, "1")
+        } else if span_eq(src, a.local_name, "vflip") {
+            t.vflip = span_eq(src, a.value, "1")
+        } else if span_eq(src, a.local_name, "rotate") {
+            t.rotate = span_eq(src, a.value, "1")
+        } else if span_eq(src, a.local_name, "preferuntransformed") {
+            t.prefer_untransformed = span_eq(src, a.value, "1")
+        }
+    }
+    skip_element_body(src, mut it, open_tok, depth + 1u64, limits.max_xml_depth)?
+    t
+}
+
+priv fn parse_tile_def_element(
+    src: [u8],
+    mut it: XmlTokenIter,
+    open_tok: XmlToken,
+    depth: u64,
+    limits: ParseLimits,
+) -> TileDefinition fails { TmxError } {
+    let id: Option<u32> = .None
+    let user_type: Option<str> = .None
+    let user_class: Option<str> = .None
+    let probability: f32 = 1.0f32
+    let rx: Option<i32> = .None
+    let ry: Option<i32> = .None
+    let rw: Option<i32> = .None
+    let rh: Option<i32> = .None
+
+    let ait: AttrIter = AttrIter.new(src, open_tok.body)
+    loop {
+        let .Some(a) = ait.next()? else { break }
+        if span_eq(src, a.local_name, "id") {
+            id = .Some(parse_u32_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "type") {
+            user_type = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "class") {
+            user_class = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "probability") {
+            probability = parse_f32_span(src, a.value)?
+        } else if span_eq(src, a.local_name, "x") {
+            rx = .Some(parse_i32_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "y") {
+            ry = .Some(parse_i32_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "width") {
+            rw = .Some(parse_i32_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "height") {
+            rh = .Some(parse_i32_span(src, a.value)?)
+        }
+    }
+
+    let .Some(tile_id) = id else { fail .MissingAttribute { at: open_tok.offset } }
+
+    let image: Option<Image> = .None
+    let animation: Option<Vec<Frame>> = .None
+    let collision: Option<ObjectGroup> = .None
+    let properties: Vec<Property> = []
+
+    if open_tok.kind == .Start {
+        loop {
+            let .Some(tok) = next_element_token(mut it)? else {
+                fail .UnexpectedEof { at: open_tok.offset }
+            }
+            if tok.kind == .End {
+                if !spans_eq(src, tok.full_name, open_tok.full_name) {
+                    fail .MismatchedClosingTag { at: tok.offset }
+                }
+                break
+            }
+            if span_eq(src, tok.local_name, "image") {
+                image = .Some(parse_image_element(src, mut it, tok, depth + 1u64, limits)?)
+            } else if span_eq(src, tok.local_name, "animation") {
+                animation = .Some(parse_animation_element(src, mut it, tok, depth + 1u64, limits)?)
+            } else if span_eq(src, tok.local_name, "objectgroup") {
+                let (og, _) = parse_objectgroup_body(src, mut it, tok, [], depth + 1u64, limits)?
+                collision = .Some(og)
+            } else if span_eq(src, tok.local_name, "properties") {
+                properties = parse_properties_element(src, mut it, tok, depth + 1u64, limits)?
+            } else {
+                skip_element_body(src, mut it, tok, depth + 1u64, limits.max_xml_depth)?
+            }
+        }
+    }
+
+    let image_rect: Option<ImageRect> = match image {
+        .Some(img) => .Some(ImageRect {
+            x: rx ?? 0i32,
+            y: ry ?? 0i32,
+            width: rw ?? img.width,
+            height: rh ?? img.height,
+        }),
+        .None => .None,
+    }
+
+    let resolved_type: str = match user_type {
+        .Some(t) => t,
+        .None => user_class ?? "",
+    }
+
+    TileDefinition {
+        id: tile_id,
+        user_type: resolved_type,
+        probability,
+        image,
+        image_rect,
+        animation,
+        collision,
+        properties,
+    }
+}
+
+priv fn parse_animation_element(
+    src: [u8],
+    mut it: XmlTokenIter,
+    open_tok: XmlToken,
+    depth: u64,
+    limits: ParseLimits,
+) -> Vec<Frame> fails { TmxError } {
+    let frames: Vec<Frame> = []
+    if open_tok.kind == .Empty {
+        return frames
+    }
+    loop {
+        let .Some(tok) = next_element_token(mut it)? else {
+            fail .UnexpectedEof { at: open_tok.offset }
+        }
+        if tok.kind == .End {
+            if !spans_eq(src, tok.full_name, open_tok.full_name) {
+                fail .MismatchedClosingTag { at: tok.offset }
+            }
+            break
+        }
+        if span_eq(src, tok.local_name, "frame") {
+            let tid: Option<u32> = .None
+            let dur: Option<u32> = .None
+            let ait: AttrIter = AttrIter.new(src, tok.body)
+            loop {
+                let .Some(a) = ait.next()? else { break }
+                if span_eq(src, a.local_name, "tileid") {
+                    tid = .Some(parse_u32_span(src, a.value)?)
+                } else if span_eq(src, a.local_name, "duration") {
+                    dur = .Some(parse_u32_span(src, a.value)?)
+                }
+            }
+            skip_element_body(src, mut it, tok, depth + 1u64, limits.max_xml_depth)?
+            let .Some(tv) = tid else { fail .MissingAttribute { at: tok.offset } }
+            let .Some(dv) = dur else { fail .MissingAttribute { at: tok.offset } }
+            frames.push(Frame { tile_id: tv, duration: dv })
+        } else {
+            skip_element_body(src, mut it, tok, depth + 1u64, limits.max_xml_depth)?
+        }
+    }
+    frames
+}
+
+// ---------------------------------------------------------------------------
+// Layers Parser (TileLayer, ObjectGroup, ImageLayer, Recursive GroupLayer)
+// ---------------------------------------------------------------------------
+
+/// `layer_tag`: `0` = `<layer>`, `1` = `<objectgroup>`, `2` = `<imagelayer>`, `3` = `<group>`.
+priv fn parse_layer_element(
+    src: [u8],
+    mut it: XmlTokenIter,
+    open_tok: XmlToken,
+    layer_tag: u8,
+    infinite: bool,
+    first_gids: [u32],
+    depth: u64,
+    limits: ParseLimits,
+) -> Layer fails { TmxError } {
+    if depth >= limits.max_xml_depth {
+        fail .NestingLimitExceeded { at: open_tok.offset }
+    }
+
+    let id: u32 = 0u32
+    let name: str = ""
+    let user_type: Option<str> = .None
+    let user_class: Option<str> = .None
+    let visible: bool = true
+    let locked: bool = false
+    let offset_x: f32 = 0.0f32
+    let offset_y: f32 = 0.0f32
+    let parallax_x: f32 = 1.0f32
+    let parallax_y: f32 = 1.0f32
+    let opacity: f32 = 1.0f32
+    let blend_mode: str = "normal"
+    let tint_color: Option<Color> = .None
+
+    let width_attr: Option<u32> = .None
+    let height_attr: Option<u32> = .None
+    let repeat_x: bool = false
+    let repeat_y: bool = false
+
+    let ait: AttrIter = AttrIter.new(src, open_tok.body)
+    loop {
+        let .Some(a) = ait.next()? else { break }
+        if span_eq(src, a.local_name, "id") {
+            id = parse_u32_span(src, a.value)?
+        } else if span_eq(src, a.local_name, "name") {
+            name = decode_xml_span_to_str(src, a.value)?
+        } else if span_eq(src, a.local_name, "type") {
+            user_type = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "class") {
+            user_class = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "visible") {
+            visible = parse_i32_span(src, a.value)? == 1i32
+        } else if span_eq(src, a.local_name, "locked") {
+            locked = parse_i32_span(src, a.value)? != 0i32
+        } else if span_eq(src, a.local_name, "offsetx") {
+            offset_x = parse_f32_span(src, a.value)?
+        } else if span_eq(src, a.local_name, "offsety") {
+            offset_y = parse_f32_span(src, a.value)?
+        } else if span_eq(src, a.local_name, "parallaxx") {
+            parallax_x = parse_f32_span(src, a.value)?
+        } else if span_eq(src, a.local_name, "parallaxy") {
+            parallax_y = parse_f32_span(src, a.value)?
+        } else if span_eq(src, a.local_name, "opacity") {
+            opacity = parse_f32_span(src, a.value)?
+        } else if span_eq(src, a.local_name, "mode") {
+            blend_mode = decode_xml_span_to_str(src, a.value)?
+        } else if span_eq(src, a.local_name, "tintcolor") {
+            tint_color = .Some(parse_color_span(src, a.value)?)
+        } else if layer_tag == 0u8 && span_eq(src, a.local_name, "width") {
+            width_attr = .Some(parse_u32_span(src, a.value)?)
+        } else if layer_tag == 0u8 && span_eq(src, a.local_name, "height") {
+            height_attr = .Some(parse_u32_span(src, a.value)?)
+        } else if layer_tag == 2u8 && span_eq(src, a.local_name, "repeatx") {
+            repeat_x = parse_i32_span(src, a.value)? == 1i32
+        } else if layer_tag == 2u8 && span_eq(src, a.local_name, "repeaty") {
+            repeat_y = parse_i32_span(src, a.value)? == 1i32
+        }
+    }
+
+    let resolved_type: str = match user_type {
+        .Some(t) => t,
+        .None => user_class ?? "",
+    }
+
+    if layer_tag == 0u8 {
+        let lw: u32 = match width_attr {
+            .Some(w) => w,
+            .None => if infinite { 0u32 } else { fail .MissingAttribute { at: open_tok.offset } },
+        }
+        let lh: u32 = match height_attr {
+            .Some(h) => h,
+            .None => if infinite { 0u32 } else { fail .MissingAttribute { at: open_tok.offset } },
+        }
+        let (tl, props) = parse_tile_layer_body(src, mut it, open_tok, lw, lh, infinite, first_gids, depth, limits)?
+        return Layer {
+            id, name, user_type: resolved_type, visible, locked,
+            offset_x, offset_y, parallax_x, parallax_y, opacity,
+            blend_mode, tint_color, properties: props,
+            kind: .Tile(tl),
+        }
+    }
+    if layer_tag == 1u8 {
+        let (og, props) = parse_objectgroup_body(src, mut it, open_tok, first_gids, depth, limits)?
+        return Layer {
+            id, name, user_type: resolved_type, visible, locked,
+            offset_x, offset_y, parallax_x, parallax_y, opacity,
+            blend_mode, tint_color, properties: props,
+            kind: .ObjectGroup(og),
+        }
+    }
+    if layer_tag == 2u8 {
+        let image: Option<Image> = .None
+        let props: Vec<Property> = []
+        if open_tok.kind == .Start {
+            loop {
+                let .Some(tok) = next_element_token(mut it)? else {
+                    fail .UnexpectedEof { at: open_tok.offset }
+                }
+                if tok.kind == .End {
+                    if !spans_eq(src, tok.full_name, open_tok.full_name) {
+                        fail .MismatchedClosingTag { at: tok.offset }
+                    }
+                    break
+                }
+                if span_eq(src, tok.local_name, "image") {
+                    image = .Some(parse_image_element(src, mut it, tok, depth + 1u64, limits)?)
+                } else if span_eq(src, tok.local_name, "properties") {
+                    props = parse_properties_element(src, mut it, tok, depth + 1u64, limits)?
+                } else {
+                    skip_element_body(src, mut it, tok, depth + 1u64, limits.max_xml_depth)?
+                }
+            }
+        }
+        return Layer {
+            id, name, user_type: resolved_type, visible, locked,
+            offset_x, offset_y, parallax_x, parallax_y, opacity,
+            blend_mode, tint_color, properties: props,
+            kind: .Image(ImageLayer { image, repeat_x, repeat_y }),
+        }
+    }
+
+    // Group layer (recursive)
+    let children: Vec<Layer> = []
+    let props: Vec<Property> = []
+    if open_tok.kind == .Start {
+        loop {
+            let .Some(tok) = next_element_token(mut it)? else {
+                fail .UnexpectedEof { at: open_tok.offset }
+            }
+            if tok.kind == .End {
+                if !spans_eq(src, tok.full_name, open_tok.full_name) {
+                    fail .MismatchedClosingTag { at: tok.offset }
+                }
+                break
+            }
+            if span_eq(src, tok.local_name, "layer") {
+                children.push(parse_layer_element(src, mut it, tok, 0u8, infinite, first_gids, depth + 1u64, limits)?)
+            } else if span_eq(src, tok.local_name, "objectgroup") {
+                children.push(parse_layer_element(src, mut it, tok, 1u8, infinite, first_gids, depth + 1u64, limits)?)
+            } else if span_eq(src, tok.local_name, "imagelayer") {
+                children.push(parse_layer_element(src, mut it, tok, 2u8, infinite, first_gids, depth + 1u64, limits)?)
+            } else if span_eq(src, tok.local_name, "group") {
+                children.push(parse_layer_element(src, mut it, tok, 3u8, infinite, first_gids, depth + 1u64, limits)?)
+            } else if span_eq(src, tok.local_name, "properties") {
+                props = parse_properties_element(src, mut it, tok, depth + 1u64, limits)?
+            } else {
+                skip_element_body(src, mut it, tok, depth + 1u64, limits.max_xml_depth)?
+            }
+        }
+    }
+    Layer {
+        id, name, user_type: resolved_type, visible, locked,
+        offset_x, offset_y, parallax_x, parallax_y, opacity,
+        blend_mode, tint_color, properties: props,
+        kind: .Group(GroupLayer { layers: children }),
+    }
+}
+
+priv fn parse_tile_layer_body(
+    src: [u8],
+    mut it: XmlTokenIter,
+    open_tok: XmlToken,
+    width: u32,
+    height: u32,
+    infinite: bool,
+    first_gids: [u32],
+    depth: u64,
+    limits: ParseLimits,
+) -> (TileLayer, Vec<Property>) fails { TmxError } {
+    let result: TileLayer = if infinite {
+        .Infinite(InfiniteTileLayer {
+            encoding: .Csv,
+            compression: .None,
+            chunks: [],
+        })
+    } else {
+        .Finite(FiniteTileLayer {
+            width,
+            height,
+            encoding: .Csv,
+            compression: .None,
+            tiles: [],
+        })
+    }
+    let props: Vec<Property> = []
+
+    if open_tok.kind == .Start {
+        loop {
+            let .Some(tok) = next_element_token(mut it)? else {
+                fail .UnexpectedEof { at: open_tok.offset }
+            }
+            if tok.kind == .End {
+                if !spans_eq(src, tok.full_name, open_tok.full_name) {
+                    fail .MismatchedClosingTag { at: tok.offset }
+                }
+                break
+            }
+            if span_eq(src, tok.local_name, "data") {
+                result = parse_data_element(src, mut it, tok, width, height, infinite, first_gids, depth + 1u64, limits)?
+            } else if span_eq(src, tok.local_name, "properties") {
+                props = parse_properties_element(src, mut it, tok, depth + 1u64, limits)?
+            } else {
+                skip_element_body(src, mut it, tok, depth + 1u64, limits.max_xml_depth)?
+            }
+        }
+    }
+
+    (result, props)
+}
+
+priv fn parse_data_encoding_attrs(src: [u8], data_tok: XmlToken) -> (DataEncoding, DataCompression) fails { TmxError } {
+    let encoding: DataEncoding = .Xml
+    let compression: DataCompression = .None
+    let ait: AttrIter = AttrIter.new(src, data_tok.body)
+    loop {
+        let .Some(a) = ait.next()? else { break }
+        if span_eq(src, a.local_name, "encoding") {
+            if span_eq(src, a.value, "csv") {
+                encoding = .Csv
+            } else if span_eq(src, a.value, "base64") {
+                encoding = .Base64
+            } else {
+                fail .InvalidEncoding { at: a.value.start }
+            }
+        } else if span_eq(src, a.local_name, "compression") {
+            if span_eq(src, a.value, "zlib") {
+                compression = .Zlib
+            } else if span_eq(src, a.value, "gzip") {
+                compression = .Gzip
+            } else {
+                fail .InvalidCompression { at: a.value.start }
+            }
+        }
+    }
+    if encoding != .Base64 && compression != .None {
+        fail .InvalidCompression { at: data_tok.offset }
+    }
+    (encoding, compression)
+}
+
+priv fn parse_xml_tile_children(
+    src: [u8],
+    mut it: XmlTokenIter,
+    open_tok: XmlToken,
+    first_gids: [u32],
+    depth: u64,
+    limits: ParseLimits,
+) -> Vec<Option<LayerTile>> fails { TmxError } {
+    let tiles: Vec<Option<LayerTile>> = []
+    if open_tok.kind == .Empty {
+        return tiles
+    }
+    loop {
+        let .Some(tok) = next_element_token(mut it)? else {
+            fail .UnexpectedEof { at: open_tok.offset }
+        }
+        if tok.kind == .End {
+            if !spans_eq(src, tok.full_name, open_tok.full_name) {
+                fail .MismatchedClosingTag { at: tok.offset }
+            }
+            break
+        }
+        if span_eq(src, tok.local_name, "tile") {
+            let gid: u32 = 0u32
+            let ait: AttrIter = AttrIter.new(src, tok.body)
+            loop {
+                let .Some(a) = ait.next()? else { break }
+                if span_eq(src, a.local_name, "gid") {
+                    gid = parse_u32_span(src, a.value)?
+                }
+            }
+            skip_element_body(src, mut it, tok, depth + 1u64, limits.max_xml_depth)?
+            if tiles.len() >= limits.max_tiles_per_layer {
+                fail .DecompressionLimitExceeded { limit: limits.max_tiles_per_layer * 4u64 }
+            }
+            tiles.push(resolve_gid(gid, first_gids))
+        } else {
+            skip_element_body(src, mut it, tok, depth + 1u64, limits.max_xml_depth)?
+        }
+    }
+    tiles
+}
+
+priv fn parse_encoded_tile_body(
+    src: [u8],
+    mut it: XmlTokenIter,
+    open_tok: XmlToken,
+    encoding: DataEncoding,
+    compression: DataCompression,
+    expected_tiles: u64,
+    first_gids: [u32],
+    depth: u64,
+    limits: ParseLimits,
+) -> Vec<Option<LayerTile>> fails { TmxError } {
+    if encoding == .Xml {
+        return parse_xml_tile_children(src, mut it, open_tok, first_gids, depth, limits)?
+    }
+    if try_read_simple_text_span(src, mut it, open_tok)? is .Some(sp) {
+        return decode_tile_payload(
+            src[sp.start..sp.end],
+            encoding,
+            compression,
+            first_gids,
+            expected_tiles,
+            limits.max_decompressed_bytes,
+            limits.max_tiles_per_layer,
+        )?
+    }
+    let raw_bytes: std.bytes.Bytes = read_element_bytes_slow(src, mut it, open_tok, depth, limits.max_xml_depth)?
+    decode_tile_payload(
+        raw_bytes.view_of(),
+        encoding,
+        compression,
+        first_gids,
+        expected_tiles,
+        limits.max_decompressed_bytes,
+        limits.max_tiles_per_layer,
+    )?
+}
+
+priv fn parse_data_element(
+    src: [u8],
+    mut it: XmlTokenIter,
+    data_tok: XmlToken,
+    width: u32,
+    height: u32,
+    infinite: bool,
+    first_gids: [u32],
+    depth: u64,
+    limits: ParseLimits,
+) -> TileLayer fails { TmxError } {
+    let (encoding, compression) = parse_data_encoding_attrs(src, data_tok)?
+
+    if !infinite {
+        let expected: u64 = checked_mul_u64(width.to_u64(), height.to_u64())?
+        if expected > limits.max_tiles_per_layer {
+            fail .DecompressionLimitExceeded { limit: limits.max_tiles_per_layer * 4u64 }
+        }
+        let tiles: Vec<Option<LayerTile>> = parse_encoded_tile_body(
+            src, mut it, data_tok, encoding, compression, expected, first_gids, depth, limits,
+        )?
+        if tiles.len() < expected {
+            fail .InvalidTileDataLength { expected, actual: tiles.len() }
+        }
+        return .Finite(FiniteTileLayer {
+            width,
+            height,
+            encoding,
+            compression,
+            tiles,
+        })
+    }
+
+    let chunks: Vec<Chunk> = []
+    if data_tok.kind == .Start {
+        loop {
+            let .Some(tok) = next_element_token(mut it)? else {
+                fail .UnexpectedEof { at: data_tok.offset }
+            }
+            if tok.kind == .End {
+                if !spans_eq(src, tok.full_name, data_tok.full_name) {
+                    fail .MismatchedClosingTag { at: tok.offset }
+                }
+                break
+            }
+            if span_eq(src, tok.local_name, "chunk") {
+                chunks.push(parse_chunk_element(src, mut it, tok, encoding, compression, first_gids, depth + 1u64, limits)?)
+            } else {
+                skip_element_body(src, mut it, tok, depth + 1u64, limits.max_xml_depth)?
+            }
+        }
+    }
+    .Infinite(InfiniteTileLayer {
+        encoding,
+        compression,
+        chunks,
+    })
+}
+
+priv fn parse_chunk_element(
+    src: [u8],
+    mut it: XmlTokenIter,
+    chunk_tok: XmlToken,
+    encoding: DataEncoding,
+    compression: DataCompression,
+    first_gids: [u32],
+    depth: u64,
+    limits: ParseLimits,
+) -> Chunk fails { TmxError } {
+    let x_attr: Option<i32> = .None
+    let y_attr: Option<i32> = .None
+    let w_attr: Option<u32> = .None
+    let h_attr: Option<u32> = .None
+
+    let ait: AttrIter = AttrIter.new(src, chunk_tok.body)
+    loop {
+        let .Some(a) = ait.next()? else { break }
+        if span_eq(src, a.local_name, "x") {
+            x_attr = .Some(parse_i32_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "y") {
+            y_attr = .Some(parse_i32_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "width") {
+            w_attr = .Some(parse_u32_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "height") {
+            h_attr = .Some(parse_u32_span(src, a.value)?)
+        }
+    }
+    let .Some(cx) = x_attr else { fail .MissingAttribute { at: chunk_tok.offset } }
+    let .Some(cy) = y_attr else { fail .MissingAttribute { at: chunk_tok.offset } }
+    let .Some(cw) = w_attr else { fail .MissingAttribute { at: chunk_tok.offset } }
+    let .Some(ch) = h_attr else { fail .MissingAttribute { at: chunk_tok.offset } }
+
+    if cw != 0u32 && ch != 0u32 {
+        let last_x: i64 = cx.to_i64() + cw.to_i64() - 1i64
+        let last_y: i64 = cy.to_i64() + ch.to_i64() - 1i64
+        if last_x > 2_147_483_647i64 || last_y > 2_147_483_647i64 {
+            fail .ChunkCoordinateOverflow { at: chunk_tok.offset }
+        }
+    }
+
+    let expected: u64 = checked_mul_u64(cw.to_u64(), ch.to_u64())?
+    if expected > limits.max_tiles_per_layer {
+        fail .DecompressionLimitExceeded { limit: limits.max_tiles_per_layer * 4u64 }
+    }
+    let tiles: Vec<Option<LayerTile>> = parse_encoded_tile_body(
+        src, mut it, chunk_tok, encoding, compression, expected, first_gids, depth, limits,
+    )?
+    if tiles.len() < expected {
+        fail .InvalidTileDataLength { expected, actual: tiles.len() }
+    }
+    while tiles.len() > expected {
+        let _ = tiles.pop() ?? .None
+    }
+
+    Chunk { x: cx, y: cy, width: cw, height: ch, tiles }
+}
+
+// ---------------------------------------------------------------------------
+// ObjectGroup & Object Parser
+// ---------------------------------------------------------------------------
+
+priv fn parse_objectgroup_body(
+    src: [u8],
+    mut it: XmlTokenIter,
+    open_tok: XmlToken,
+    first_gids: [u32],
+    depth: u64,
+    limits: ParseLimits,
+) -> (ObjectGroup, Vec<Property>) fails { TmxError } {
+    let color: Option<Color> = .None
+    let draw_order: DrawOrder = .TopDown
+
+    let ait: AttrIter = AttrIter.new(src, open_tok.body)
+    loop {
+        let .Some(a) = ait.next()? else { break }
+        if span_eq(src, a.local_name, "color") {
+            color = .Some(parse_color_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "draworder") {
+            draw_order = parse_draworder_span(src, a.value)?
+        }
+    }
+
+    let objects: Vec<Object> = []
+    let props: Vec<Property> = []
+
+    if open_tok.kind == .Start {
+        loop {
+            let .Some(tok) = next_element_token(mut it)? else {
+                fail .UnexpectedEof { at: open_tok.offset }
+            }
+            if tok.kind == .End {
+                if !spans_eq(src, tok.full_name, open_tok.full_name) {
+                    fail .MismatchedClosingTag { at: tok.offset }
+                }
+                break
+            }
+            if span_eq(src, tok.local_name, "object") {
+                objects.push(parse_object_element(src, mut it, tok, first_gids, depth + 1u64, limits)?)
+            } else if span_eq(src, tok.local_name, "properties") {
+                props = parse_properties_element(src, mut it, tok, depth + 1u64, limits)?
+            } else {
+                skip_element_body(src, mut it, tok, depth + 1u64, limits.max_xml_depth)?
+            }
+        }
+    }
+
+    (ObjectGroup { color, draw_order, objects }, props)
+}
+
+priv fn parse_object_element(
+    src: [u8],
+    mut it: XmlTokenIter,
+    open_tok: XmlToken,
+    first_gids: [u32],
+    depth: u64,
+    limits: ParseLimits,
+) -> Object fails { TmxError } {
+    let id: u32 = 0u32
+    let name: str = ""
+    let user_type: Option<str> = .None
+    let user_class: Option<str> = .None
+    let x: f32 = 0.0f32
+    let y: f32 = 0.0f32
+    let width: f32 = 0.0f32
+    let height: f32 = 0.0f32
+    let rotation: f32 = 0.0f32
+    let opacity: f32 = 1.0f32
+    let visible: bool = true
+    let gid: Option<u32> = .None
+
+    let ait: AttrIter = AttrIter.new(src, open_tok.body)
+    loop {
+        let .Some(a) = ait.next()? else { break }
+        if span_eq(src, a.local_name, "id") {
+            id = parse_u32_span(src, a.value)?
+        } else if span_eq(src, a.local_name, "name") {
+            name = decode_xml_span_to_str(src, a.value)?
+        } else if span_eq(src, a.local_name, "type") {
+            user_type = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "class") {
+            user_class = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "x") {
+            x = parse_f32_span(src, a.value)?
+        } else if span_eq(src, a.local_name, "y") {
+            y = parse_f32_span(src, a.value)?
+        } else if span_eq(src, a.local_name, "width") {
+            width = parse_f32_span(src, a.value)?
+        } else if span_eq(src, a.local_name, "height") {
+            height = parse_f32_span(src, a.value)?
+        } else if span_eq(src, a.local_name, "rotation") {
+            rotation = parse_f32_span(src, a.value)?
+        } else if span_eq(src, a.local_name, "opacity") {
+            opacity = parse_f32_span(src, a.value)?
+        } else if span_eq(src, a.local_name, "visible") {
+            visible = parse_i32_span(src, a.value)? == 1i32
+        } else if span_eq(src, a.local_name, "gid") {
+            gid = .Some(parse_u32_span(src, a.value)?)
+        }
+    }
+
+    let tile: Option<LayerTile> = match gid {
+        .Some(raw) => resolve_gid(raw, first_gids),
+        .None => .None,
+    }
+
+    let shape: Option<ObjectShape> = .None
+    let props: Vec<Property> = []
+
+    if open_tok.kind == .Start {
+        loop {
+            let .Some(tok) = next_element_token(mut it)? else {
+                fail .UnexpectedEof { at: open_tok.offset }
+            }
+            if tok.kind == .End {
+                if !spans_eq(src, tok.full_name, open_tok.full_name) {
+                    fail .MismatchedClosingTag { at: tok.offset }
+                }
+                break
+            }
+            if span_eq(src, tok.local_name, "ellipse") {
+                skip_element_body(src, mut it, tok, depth + 1u64, limits.max_xml_depth)?
+                shape = .Some(.Ellipse { width, height })
+            } else if span_eq(src, tok.local_name, "capsule") {
+                skip_element_body(src, mut it, tok, depth + 1u64, limits.max_xml_depth)?
+                shape = .Some(.Capsule { width, height })
+            } else if span_eq(src, tok.local_name, "point") {
+                skip_element_body(src, mut it, tok, depth + 1u64, limits.max_xml_depth)?
+                shape = .Some(.Point)
+            } else if span_eq(src, tok.local_name, "polygon") {
+                let pts: Vec<Point> = parse_points_element(src, mut it, tok, depth + 1u64, limits)?
+                shape = .Some(.Polygon { points: pts })
+            } else if span_eq(src, tok.local_name, "polyline") {
+                let pts: Vec<Point> = parse_points_element(src, mut it, tok, depth + 1u64, limits)?
+                shape = .Some(.Polyline { points: pts })
+            } else if span_eq(src, tok.local_name, "text") {
+                let td: TextData = parse_text_element(src, mut it, tok, depth + 1u64, limits)?
+                shape = .Some(.Text { width, height, text: td })
+            } else if span_eq(src, tok.local_name, "properties") {
+                props = parse_properties_element(src, mut it, tok, depth + 1u64, limits)?
+            } else {
+                skip_element_body(src, mut it, tok, depth + 1u64, limits.max_xml_depth)?
+            }
+        }
+    }
+
+    let final_shape: ObjectShape = shape ?? .Rect { width, height }
+    let resolved_type: str = match user_type {
+        .Some(t) => t,
+        .None => user_class ?? "",
+    }
+
+    Object {
+        id,
+        name,
+        user_type: resolved_type,
+        x,
+        y,
+        rotation,
+        opacity,
+        visible,
+        gid,
+        tile,
+        shape: final_shape,
+        properties: props,
+    }
+}
+
+priv fn parse_points_element(
+    src: [u8],
+    mut it: XmlTokenIter,
+    open_tok: XmlToken,
+    depth: u64,
+    limits: ParseLimits,
+) -> Vec<Point> fails { TmxError } {
+    let pts_span: Option<ByteSpan> = .None
+    let ait: AttrIter = AttrIter.new(src, open_tok.body)
+    loop {
+        let .Some(a) = ait.next()? else { break }
+        if span_eq(src, a.local_name, "points") {
+            pts_span = .Some(a.value)
+        }
+    }
+    skip_element_body(src, mut it, open_tok, depth + 1u64, limits.max_xml_depth)?
+    let .Some(sp) = pts_span else { fail .MissingAttribute { at: open_tok.offset } }
+    parse_points_span(src, sp)?
+}
+
+/// Parse space-separated `"x1,y1 x2,y2 ..."` coordinate pairs into `Vec<Point>`.
+pub fn parse_points_span(src: [u8], sp: ByteSpan) -> Vec<Point> fails { TmxError } {
+    let pts: Vec<Point> = []
+    let p: u64 = sp.start
+    let end: u64 = sp.end
+    while p < end {
+        while p < end && is_xml_ws(src[p]) {
+            p += 1u64
+        }
+        if p >= end {
+            break
+        }
+        let pair_start: u64 = p
+        while p < end && !is_xml_ws(src[p]) {
+            p += 1u64
+        }
+        let pair_end: u64 = p
+        let comma: u64 = std.bytes.find_byte(src, pair_start, pair_end, 44u8)
+        if comma >= pair_end {
+            fail .InvalidPoints { at: pair_start }
+        }
+        let comma2: u64 = std.bytes.find_byte(src, comma + 1u64, pair_end, 44u8)
+        if comma2 < pair_end {
+            fail .InvalidPoints { at: comma2 }
+        }
+        let px: f32 = try {
+            parse_f32_span(src, ByteSpan { start: pair_start, end: comma })?
+        } catch {
+            _ => fail .InvalidPoints { at: pair_start },
+        }
+        let py: f32 = try {
+            parse_f32_span(src, ByteSpan { start: comma + 1u64, end: pair_end })?
+        } catch {
+            _ => fail .InvalidPoints { at: comma + 1u64 },
+        }
+        pts.push(Point { x: px, y: py })
+    }
+    if pts.is_empty() {
+        fail .InvalidPoints { at: sp.start }
+    }
+    pts
+}
+
+priv fn parse_text_element(
+    src: [u8],
+    mut it: XmlTokenIter,
+    open_tok: XmlToken,
+    depth: u64,
+    limits: ParseLimits,
+) -> TextData fails { TmxError } {
+    let td: TextData = TextData.default()
+
+    let ait: AttrIter = AttrIter.new(src, open_tok.body)
+    loop {
+        let .Some(a) = ait.next()? else { break }
+        if span_eq(src, a.local_name, "fontfamily") {
+            td.font_family = decode_xml_span_to_str(src, a.value)?
+        } else if span_eq(src, a.local_name, "pixelsize") {
+            td.pixel_size = parse_u32_span(src, a.value)?
+        } else if span_eq(src, a.local_name, "wrap") {
+            td.wrap = parse_i32_span(src, a.value)? == 1i32
+        } else if span_eq(src, a.local_name, "color") {
+            td.color = parse_color_span(src, a.value)?
+        } else if span_eq(src, a.local_name, "bold") {
+            td.bold = parse_i32_span(src, a.value)? == 1i32
+        } else if span_eq(src, a.local_name, "italic") {
+            td.italic = parse_i32_span(src, a.value)? == 1i32
+        } else if span_eq(src, a.local_name, "underline") {
+            td.underline = parse_i32_span(src, a.value)? == 1i32
+        } else if span_eq(src, a.local_name, "strikeout") {
+            td.strikeout = parse_i32_span(src, a.value)? == 1i32
+        } else if span_eq(src, a.local_name, "kerning") {
+            td.kerning = parse_i32_span(src, a.value)? == 1i32
+        } else if span_eq(src, a.local_name, "halign") {
+            td.halign = parse_halign_span(src, a.value)?
+        } else if span_eq(src, a.local_name, "valign") {
+            td.valign = parse_valign_span(src, a.value)?
+        }
+    }
+
+    td.text = read_element_text_owned(src, mut it, open_tok, depth + 1u64, limits.max_xml_depth)?
+    td
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Streaming Summary Scanner (`scan_tmx_summary`)
+// ---------------------------------------------------------------------------
+
+/// Stream a Tiled `.tmx` XML map and collect complete structural metadata and CSV
+/// non-empty tile counts with **zero heap allocations** (proven by `@budget(max_heap_allocs: 0)`).
+pub fn scan_tmx_summary(src: [u8]) -> TmxSummary fails { TmxError } {
+    let it: XmlTokenIter = XmlTokenIter.new(src)?
+    let .Some(root) = next_element_token(mut it)? else {
+        fail .UnexpectedEof { at: 0u64 }
+    }
+    if root.kind == .End || !span_eq(src, root.local_name, "map") {
+        fail .UnexpectedRootTag { at: root.offset }
+    }
+
+    let orientation: Option<Orientation> = .None
+    let renderorder: RenderOrder = .RightDown
+    let width: Option<u32> = .None
+    let height: Option<u32> = .None
+    let tilewidth: Option<u32> = .None
+    let tileheight: Option<u32> = .None
+    let infinite: bool = false
+    let has_bg: bool = false
+    let bg_color: Color = Color.argb(0u8, 0u8, 0u8, 0u8)
+
+    let ait: AttrIter = AttrIter.new(src, root.body)
+    loop {
+        let .Some(a) = ait.next()? else { break }
+        if span_eq(src, a.local_name, "orientation") {
+            orientation = .Some(parse_orientation_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "renderorder") {
+            renderorder = parse_renderorder_span(src, a.value)?
+        } else if span_eq(src, a.local_name, "width") {
+            width = .Some(parse_u32_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "height") {
+            height = .Some(parse_u32_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "tilewidth") {
+            tilewidth = .Some(parse_u32_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "tileheight") {
+            tileheight = .Some(parse_u32_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "infinite") {
+            infinite = span_eq(src, a.value, "1")
+        } else if span_eq(src, a.local_name, "backgroundcolor") {
+            bg_color = parse_color_span(src, a.value)?
+            has_bg = true
+        }
+    }
+
+    let .Some(ori_val) = orientation else { fail .MissingAttribute { at: root.offset } }
+    let .Some(w_val) = width else { fail .MissingAttribute { at: root.offset } }
+    let .Some(h_val) = height else { fail .MissingAttribute { at: root.offset } }
+    let .Some(tw_val) = tilewidth else { fail .MissingAttribute { at: root.offset } }
+    let .Some(th_val) = tileheight else { fail .MissingAttribute { at: root.offset } }
+
+    let summary: TmxSummary = TmxSummary {
+        orientation: ori_val,
+        renderorder,
+        width: w_val,
+        height: h_val,
+        tilewidth: tw_val,
+        tileheight: th_val,
+        infinite,
+        has_backgroundcolor: has_bg,
+        backgroundcolor: bg_color,
+        tileset_count: 0u32,
+        external_tileset_count: 0u32,
+        tile_layer_count: 0u32,
+        object_group_count: 0u32,
+        image_layer_count: 0u32,
+        group_layer_count: 0u32,
+        object_count: 0u32,
+        chunk_count: 0u32,
+        property_count: 0u32,
+        csv_nonempty_tile_count: 0u64,
+    }
+
+    if root.kind == .Empty {
+        return summary
+    }
+
+    // Fixed stack-allocated tag tracker (0 heap allocations, validates tag balance up to 64 levels).
+    let stack: [ByteSpan; 64] = [ByteSpan { start: 0u64, end: 0u64 }; 64]
+    stack[0u64] = root.full_name
+    let depth: u64 = 1u64
+    let in_csv_data: bool = false
+    let in_csv_chunk: bool = false
+    let in_tileset: bool = false
+
+    loop {
+        let .Some(tok) = it.next()? else {
+            fail .UnexpectedEof { at: root.offset }
+        }
+        match tok.kind {
+            .Start | .Empty => {
+                if span_eq(src, tok.local_name, "tileset") {
+                    summary.tileset_count += 1u32
+                    let ts_it: AttrIter = AttrIter.new(src, tok.body)
+                    loop {
+                        let .Some(a) = ts_it.next()? else { break }
+                        if span_eq(src, a.local_name, "source") {
+                            summary.external_tileset_count += 1u32
+                        }
+                    }
+                    if tok.kind == .Start {
+                        in_tileset = true
+                    }
+                } else if span_eq(src, tok.local_name, "layer") {
+                    summary.tile_layer_count += 1u32
+                } else if span_eq(src, tok.local_name, "objectgroup") {
+                    if !in_tileset {
+                        summary.object_group_count += 1u32
+                    }
+                } else if span_eq(src, tok.local_name, "imagelayer") {
+                    summary.image_layer_count += 1u32
+                } else if span_eq(src, tok.local_name, "group") {
+                    summary.group_layer_count += 1u32
+                } else if span_eq(src, tok.local_name, "object") {
+                    summary.object_count += 1u32
+                } else if span_eq(src, tok.local_name, "property") {
+                    summary.property_count += 1u32
+                } else if span_eq(src, tok.local_name, "data") {
+                    if tok.kind == .Start {
+                        let d_it: AttrIter = AttrIter.new(src, tok.body)
+                        loop {
+                            let .Some(a) = d_it.next()? else { break }
+                            if span_eq(src, a.local_name, "encoding") && span_eq(src, a.value, "csv") {
+                                in_csv_data = true
+                            }
+                        }
+                    }
+                } else if span_eq(src, tok.local_name, "chunk") {
+                    summary.chunk_count += 1u32
+                    if tok.kind == .Start && in_csv_data {
+                        in_csv_chunk = true
+                    }
+                }
+
+                if tok.kind == .Start {
+                    if depth >= 64u64 {
+                        fail .NestingLimitExceeded { at: tok.offset }
+                    }
+                    stack[depth] = tok.full_name
+                    depth += 1u64
+                }
+            },
+            .Text | .CData => {
+                if (in_csv_data && !infinite) || in_csv_chunk {
+                    let trimmed: ByteSpan = trim_span(src, tok.body)
+                    if !trimmed.is_empty() {
+                        let cit: CsvGidIter = CsvGidIter.from_span(src, trimmed)
+                        loop {
+                            let .Some(gid) = cit.next()? else { break }
+                            if (gid & GID_MASK) != 0u32 {
+                                summary.csv_nonempty_tile_count += 1u64
+                            }
+                        }
+                    }
+                }
+            },
+            .End => {
+                if depth == 0u64 {
+                    fail .MismatchedClosingTag { at: tok.offset }
+                }
+                depth -= 1u64
+                if !spans_eq(src, tok.full_name, stack[depth]) {
+                    fail .MismatchedClosingTag { at: tok.offset }
+                }
+                if span_eq(src, tok.local_name, "chunk") {
+                    in_csv_chunk = false
+                } else if span_eq(src, tok.local_name, "data") {
+                    in_csv_data = false
+                    in_csv_chunk = false
+                } else if span_eq(src, tok.local_name, "tileset") {
+                    in_tileset = false
+                }
+                if depth == 0u64 {
+                    break
+                }
+            },
+        }
+    }
+
+    summary
+}

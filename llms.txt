@@ -1,0 +1,27 @@
+# tiled-tmx (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) Tiled Map Editor .tmx/.tsx XML codec: CSV/Base64/Zlib/Gzip tile data, infinite chunks, all 4 layer types, object shapes, typed properties & TmxWriter
+
+- Version: v0.1.0
+- Package name: tiled_tmx
+- Install: `blood pkg add github:Blood-Libs/tiled-tmx@v0.1.0 --name tiled_tmx`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Data & Serialization
+- Repository: https://github.com/Blood-Libs/tiled-tmx
+- Docs: https://blood-libs.github.io/tiled-tmx/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.556 ms vs Rust 0.766 ms (1.38x Rust/Blood)
+- WASM32: Blood 0.791 ms vs Rust 0.890 ms
+- Native ELF: Blood 336.9 KiB vs Rust 632.5 KiB (-47%)
+- Peak RSS: Blood 2460 KiB vs Rust 2972 KiB (-17%)
+
+## Modules (6 source files, 7500 LOC, 48 pub fn)
+- `error.blood` (104 LOC, 3 pub fn, 1 pub types)
+- `model.blood` (746 LOC, 2 pub fn, 37 pub types)
+- `parser.blood` (1969 LOC, 6 pub fn, 1 pub types)
+- `tile_data.blood` (1553 LOC, 16 pub fn, 10 pub types)
+- `writer.blood` (901 LOC, 4 pub fn, 1 pub types)
+- `xml_scan.blood` (1042 LOC, 17 pub fn, 7 pub types)
